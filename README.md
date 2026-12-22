@@ -6,9 +6,19 @@
 
 Find a server, check its required mods and start DayZ with the right load order. This independent Windows launcher uses Steam for server listings and Workshop downloads. It runs alongside the official launcher and leaves your active preset intact when you join a server.
 
-**[Download for Windows x64](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip)** · [Release notes](https://github.com/Smith2912/dayz-rust-launcher/releases/latest) · [SHA-256 checksums](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/SHA256SUMS.txt) · [Report a bug](https://github.com/Smith2912/dayz-rust-launcher/issues/new)
+**[Download for Windows x64](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip)** · [Screenshots](#screenshots) · [Release notes](https://github.com/Smith2912/dayz-rust-launcher/releases/latest) · [SHA-256 checksums](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/SHA256SUMS.txt) · [Report a bug](https://github.com/Smith2912/dayz-rust-launcher/issues/new)
 
 [Code of conduct](CODE_OF_CONDUCT.md) · [Contributing](CONTRIBUTING.md) · [Apache License 2.0](LICENSE-APACHE) · [MIT license](LICENSE-MIT) · [Security](SECURITY.md)
+
+## Screenshots
+
+[![Official server browser showing maps, in-game time, player counts and ping](docs/screenshots/official.png)](docs/screenshots/official.png)
+
+| Server filters | Workshop mods | Launch parameters | DLC |
+| :---: | :---: | :---: | :---: |
+| [![Filter by map, ping, player count and mods](docs/screenshots/filters.png)](docs/screenshots/filters.png) | [![Expanded mod showing its Workshop source, size and signature status](docs/screenshots/mod-detail.png)](docs/screenshots/mod-detail.png) | [![Basic, advanced and client launch settings](docs/screenshots/parameters-all.png)](docs/screenshots/parameters-all.png) | [![Browse Livonia, Frostline and Badlands](docs/screenshots/dlc.png)](docs/screenshots/dlc.png) |
+
+Select any screenshot to open the full 1248 × 841 image.
 
 ## Get started
 
@@ -155,7 +165,7 @@ To check the whole installed library, run `cargo test --release --locked --bin d
 
 ### Packaging and tests
 
-Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1` to create the Windows and server tools archives under `dist\`. The Windows package includes the Steamworks redistributable selected by Cargo. The EXE, window and tray icons are built from `assets/icon.png`. At runtime the launcher reads theme images from DayZ's installed launcher resources. No retail artwork is included in the repository or release.
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1` to create the Windows and server tools archives under `dist\`. The Windows package includes the Steamworks redistributable selected by Cargo. The EXE, window and tray icons are built from `assets/icon.png`. At runtime the launcher reads theme images from DayZ's installed launcher resources. The screenshots show the installed theme. The source and Windows package contain no standalone retail artwork.
 
 To check the installed theme without starting the game, run `cargo test --locked --release --bin dayz-launcher-rs installed_theme -- --ignored`. Live server tests use Steam and can vary with network conditions. Keep private addresses and account information out of shared logs.
 
