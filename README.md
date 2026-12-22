@@ -53,20 +53,24 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 ## Benchmarks
 
-You can start browsing as soon as servers appear. I tested both tabs together on one Windows PC without using saved results.
+**How long until you have 1,000 live Community servers to browse?** On my PC, vanilla took **15.02 seconds** and DayZ Rust Launcher took **4.47 seconds**. That’s about 10.5 seconds less waiting.
 
-| What I tested | Time |
-|---|---:|
-| First 100 Community servers | **1.37 seconds** |
-| First 100 Official servers | **2.09 seconds** |
-| Full refresh of 287 Official servers | **8.03 seconds** |
-| Full refresh of 9,702 Community servers | **26.82 seconds** |
-| First full check of 80 installed mods (31 GB) | **15.72 seconds** |
-| Checking those same 80 mods again with no changes | **0.25 seconds** |
+| What I timed | Vanilla | DayZ Rust Launcher |
+|---|---:|---:|
+| First 100 Official servers | 4.51 s | **2.51 s** |
+| First 250 Official servers | 6.51 s | **4.35 s** |
+| First 100 Community servers | 2.51 s | **1.69 s** |
+| First 1,000 Community servers | 15.02 s | **4.47 s** |
 
-**What improved?** An early version of my launcher took just over two minutes to refresh about 9,700 Community servers. The latest test took about 27 seconds for a similar number.
+I refreshed both tabs together on the same PC and connection. I timed how long it took to get fresh server names, before drawing them on screen. Vanilla asks for more details up front. My launcher can show a name before checking which mods you need.
 
-I only timed the Rust launcher. The repeat check shows the middle result of five runs. Downloads and game loading take extra time. Your PC and connection will affect these numbers. [See how I tested](docs/technical-guide.md#benchmark-details).
+These are the median times from four of six side-by-side tests. In the other two, vanilla got no Official names and Rust got no Community names. I left those attempts out of the times above and included them in the [full results](docs/technical-guide.md#individual-runs).
+
+**Opening the launcher** took **0.90 seconds** for vanilla and **0.46 seconds** for Rust across four tests each. That’s when the window first responded, while server names could still be loading.
+
+**Checking installed mods in DayZ Rust Launcher** took **15.72 seconds** for the first full check of 80 mods (31 GB) and **0.25 seconds** on a typical repeat with nothing changed. I don’t have a matching vanilla mod check. Downloads and loading into DayZ take extra time.
+
+[See every run and how I tested](docs/technical-guide.md#benchmark-details).
 
 ## Common questions
 

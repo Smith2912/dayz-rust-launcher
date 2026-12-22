@@ -12,16 +12,89 @@ Get-FileHash .\DayZLauncher-Rust.zip -Algorithm SHA256
 
 ## Benchmark details
 
-These measurements came from one Windows PC on December 21, 2026. Steam was online. The comparison with the official launcher in the [README](../README.md#vanilla-vs-dayz-rust-launcher) covers the controls and the visible mod list. We did not time the official launcher.
+### Live server lists
 
-### Server browser
+On December 22, 2026, I ran the installed DayZ launcher’s server browser (version `1.06.164.368`) and DayZ Rust Launcher v0.1.0 (release mode, revision `fb4fa16`) on the same Windows 11 PC with a Ryzen 5 9600X. I kept Steam online and ran one launcher at a time. Each run used a fresh process, requested Official and Community together, and counted live names only. I left Steam and Windows caches alone.
 
-The release-mode `live_public_refresh` test started both lists together without reading the launcher's saved results. Times start with the requests to Steam and end when the launcher accepts the replies. The screen can take a little longer to draw. Completion includes retries and timeouts. Some servers never replied.
+The timer starts just before the two requests. It stops at each milestone when the browser delivers that many distinct addresses with a server name, before drawing the screen. This measures how soon there are names to browse. It excludes startup, Workshop downloads and loading into DayZ.
 
-| List | First name | 100 names | 1,000 names | Finished | Distinct servers |
-|---|---:|---:|---:|---:|---:|
-| Official | 1.34 s | 2.09 s | — | 8.03 s | 287 |
-| Community | 0.81 s | 1.37 s | 4.17 s | 26.82 s | 9,702 |
+- **Vanilla.** The [test helper](benchmarks/Stock.cs) loads the installed launcher’s own `ServerBrowserService`, `OfficialServerListSource` and `InternetServerListSource`. It counts each game address and port once in `ExpandedRaw` batches. It runs the Steam callbacks with Workshop monitoring off. The directory can finish before the server details arrive, so the helper continues counting for 30 seconds.
+- **Rust.** The [live refresh test](../src/gui/steam.rs) counts distinct game addresses and ports in named `ListRow` events. It runs until the lists finish and checks the final counts. The table uses the first occurrence of each milestone.
+
+Vanilla requests additional server details and delivers rows in batches. Rust can show a Community name before looking up that server’s required mods. The launchers can apply different filters and receive different replies. A faster time here does **not** establish how long a full refresh or a join takes.
+
+#### Individual runs
+
+The table follows the order tested. Times are milliseconds to the first 1, 100 and 250 names in each list, plus 1,000 for Community. A dash means the list returned no names. These are the six paired trials, excluding setup and a separate vanilla pilot.
+
+| Pair | Launcher | Official 1 | 100 | 250 | Community 1 | 100 | 250 | 1,000 |
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Rust | 1930 | 2605 | 4467 | 1210 | 1710 | 1960 | 4467 |
+| 1 | Vanilla | 2507 | 4507 | 6508 | 2507 | 2507 | 4507 | 14524 |
+| 2 | Vanilla | 2509 | 4510 | 6510 | 1509 | 2509 | 4510 | 15515 |
+| 2 | Rust | 1718 | 2364 | 4284 | 1174 | 1663 | 1928 | 4476 |
+| 3 | Vanilla | — | — | — | 1503 | 2503 | 4503 | 15517 |
+| 3 | Rust | 1127 | 1830 | 3731 | — | — | — | — |
+| 4 | Rust | 1937 | 2678 | 4506 | — | — | — | — |
+| 4 | Vanilla | — | — | — | 2506 | 2506 | 4506 | 17529 |
+| 5 | Vanilla | 2505 | 4506 | 6506 | 2505 | 2505 | 4506 | 14521 |
+| 5 | Rust | 1742 | 2449 | 4308 | 1058 | 1557 | 1812 | 4352 |
+| 6 | Rust | 1922 | 2567 | 4398 | 1416 | 1917 | 2186 | 4691 |
+| 6 | Vanilla | 2508 | 4509 | 6512 | 2509 | 2509 | 4509 | 18526 |
+
+I used the median for each launcher across the same successful pairs (1, 2, 5, 6). For an even number of measurements I averaged the middle two. I rounded individual times to milliseconds before calculating medians. In pairs 3 and 4, vanilla delivered zero Official names in 30 seconds and Rust received zero Community addresses from Steam. Both Rust tests failed their final count check. Neither pair contributes a time to the comparison. I increased the pause between tests from about four seconds to 25–30 seconds for the last pairs. The cause of the empty lists is unknown.
+
+Steam printed `m_pRulesResponseTarget` warnings during vanilla runs 2, 5 and 6. In runs 5 and 6 they came after the last timed milestone. All three runs reached every milestone. In the one matched pair without warnings, 1,000 Community names took 14.52 s for vanilla and 4.47 s for Rust. With all matched runs the figures were 15.02 s and 4.47 s.
+
+<details>
+<summary>Repeat the live tests on Windows</summary>
+
+Start Steam, close both launchers and run each test separately from the repository root. Leave time between requests. The helper targets this installed DayZ build and depends on its internal class names. Update the game path for your installation. The compiler and output are local, and no game files are redistributed.
+
+```powershell
+# Vanilla, in a separate PowerShell session
+$game = 'C:\Program Files (x86)\Steam\steamapps\common\DayZ'
+$lib = "$game\Launcher"
+$env:DAYZ_BENCH_DIR = $game
+$env:SteamAppId = '221100'
+$env:SteamGameId = '221100'
+$env:Path = "$lib;$env:Path"
+$out = Join-Path $env:TEMP ("DayZBench-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $out | Out-Null
+& "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe" /nologo /platform:x86 /optimize+ `
+    "/out:$out\Stock.exe" "/r:$game\DayZLauncher.exe" "/r:$lib\SteamLayerWrap.dll" `
+    "/r:$lib\SharedResources.dll" "/r:$lib\Utils.dll" /r:System.Xml.Linq.dll docs\benchmarks\Stock.cs
+if ($LASTEXITCODE) { throw 'Could not build the vanilla test helper' }
+Push-Location $out
+try { .\Stock.exe 30 } finally { Pop-Location }
+```
+
+```powershell
+# Rust, with the build prerequisites below
+cargo test --release --locked --bin dayz-launcher-rs live_public_refresh -- --ignored --nocapture
+```
+
+Vanilla prints the list, milestone and elapsed milliseconds. Rust prints the unit with the time. Keep failed attempts in the record. The Rust test fails its final check if it gets 200 or fewer Official servers or 9,000 or fewer Community servers. Steam can print account information, so keep raw logs private.
+
+</details>
+
+### Opening the launcher
+
+I started the installed `DayZLauncher.exe` and the Windows v0.1.0 release of `dayz-launcher-rs.exe` without arguments, using each executable’s own folder. I started the stopwatch immediately before PowerShell’s `Start-Process -WindowStyle Hidden`, then checked the process about every 10 ms until Windows reported a responding main window titled “DayZ Launcher”. Both programs exposed this window. This measures the first responding window, which can precede fully drawn controls and server results.
+
+| Pair | Started first | Vanilla | Rust |
+|---:|---|---:|---:|
+| 1 | Vanilla | 1,506 ms | 723 ms |
+| 2 | Rust | 871 ms | 426 ms |
+| 3 | Rust | 881 ms | 476 ms |
+| 4 | Vanilla | 917 ms | 438 ms |
+| **Median** | | **899 ms** | **457 ms** |
+
+I checked the window title again three seconds later, requested a normal close and waited for exit before the next test. All eight launches exited cleanly. The PC was already running Steam, and I did not clear caches between launches.
+
+### Earlier Rust-only refresh test
+
+On December 21, 2026, a separate release-mode run finished 287 Official servers in 8.03 s and 9,702 Community servers in 26.82 s, including retries and timeouts. The first 100 names took 2.09 s and 1.37 s respectively. These single-run results are separate from the paired comparison.
 
 In a separate earlier comparison of two **Rust development builds**, the Official tab finished in 9.99 s for 288 servers and then 5.40 s for 290. Community finished in 121.72 s for 9,730 servers and then 26.08 s for 9,749. These single runs had different response counts and network conditions.
 
