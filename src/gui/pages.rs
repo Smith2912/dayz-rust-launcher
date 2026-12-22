@@ -1,0 +1,915 @@
+use super::typography::DisplayText;
+use super::{widgets::*, *};
+pub const START_PAGES: [Page; 6] = [
+    Page::News,
+    Page::Parameters,
+    Page::Mods,
+    Page::BattlEye,
+    Page::Dlc,
+    Page::Servers,
+];
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct Preferences {
+    #[serde(default)]
+    auto_subscribe: bool,
+    default_page: usize,
+    after_start: usize,
+    watched: Vec<String>,
+    favorites: Vec<String>,
+    steam_links: bool,
+    #[serde(default)]
+    tray: bool,
+    #[serde(default)]
+    classic: bool,
+    #[serde(default)]
+    software: bool,
+    #[serde(default)]
+    copies: Option<std::path::PathBuf>,
+}
+fn preferences_path() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("dayz-launcher-rs")
+            .join("ui.json"),
+    )
+}
+
+#[derive(Default)]
+pub struct Views {
+    pub auto_subscribe: bool,
+    pub options_menu: bool,
+    pub mods_options: bool,
+    pub more: bool,
+    pub save_as: bool,
+    pub rename_from: Option<String>,
+    pub dragging: Option<usize>,
+    pub mod_actions: Option<String>,
+    pub delete_preset: Option<String>,
+    pub import_open: bool,
+    pub unsubscribe: Vec<u64>,
+    pub import_path: String,
+    pub steam_links: bool,
+    pub tray: bool,
+    pub classic: bool,
+    pub software: bool,
+    pub copies: Option<std::path::PathBuf>,
+    pub default_page: usize,
+    pub after_start: usize,
+    pub params: Parameters,
+    pub owned: Vec<u64>,
+    pub play_menu: bool,
+    pub show_log: bool,
+    pub watched: Vec<String>,
+}
+impl Views {
+    pub fn pick_folder(&self, title: &str) -> Option<std::path::PathBuf> {
+        desktop::folder(title, self.classic)
+    }
+    pub fn copies_dir(&self) -> std::path::PathBuf {
+        self.copies
+            .clone()
+            .or_else(|| session::path("LocalMods"))
+            .unwrap_or_else(|| std::path::PathBuf::from("LocalMods"))
+    }
+    pub fn new() -> Self {
+        let mut view = Self {
+            default_page: 2,
+            steam_links: true,
+            ..Self::default()
+        };
+        view.owned = serde_json::from_value(json("Misc.json")["SubscribedAppIds"].take())
+            .unwrap_or_default();
+        view.params.favorites = serde_json::from_value(json("Parameters.json")["favorites"].take())
+            .unwrap_or_else(|_| vec!["window".into(), "name".into()]);
+        view.watched =
+            serde_json::from_value(json("Local.json")["autodetectionDirectories"].take())
+                .unwrap_or_default();
+        if let Some(p) = preferences_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Preferences>(&b).ok())
+        {
+            view.default_page = p.default_page.min(START_PAGES.len() - 1);
+            view.after_start = p.after_start.min(2);
+            view.watched = p.watched;
+            view.params.favorites = p.favorites;
+            view.auto_subscribe = p.auto_subscribe;
+            view.steam_links = p.steam_links;
+            view.classic = p.classic;
+            view.tray = p.tray;
+            view.software = p.software;
+            view.copies = p.copies;
+        }
+        view
+    }
+    fn preferences(&self) -> Preferences {
+        Preferences {
+            default_page: self.default_page,
+            after_start: self.after_start,
+            watched: self.watched.clone(),
+            favorites: self.params.favorites.clone(),
+            auto_subscribe: self.auto_subscribe,
+            steam_links: self.steam_links,
+            classic: self.classic,
+            tray: self.tray,
+            software: self.software,
+            copies: self.copies.clone(),
+        }
+    }
+    pub(super) fn save(&self) {
+        if let Some(p) = preferences_path() {
+            if let Err(e) = std::fs::create_dir_all(p.parent().unwrap())
+                .and_then(|_| std::fs::write(p, serde_json::to_vec_pretty(&self.preferences())?))
+            {
+                tracing::warn!("Could not save launcher preferences: {e}");
+            }
+        }
+    }
+}
+pub fn tabs(ui: &egui::Ui, app: &mut LauncherApp) {
+    match app.page {
+        Page::Servers => servers_page::tabs(ui, app),
+        Page::Parameters => {
+            let all = &mut app.views.params.all;
+            if tab(ui, 236., 129., "FAVORITES", !*all) {
+                *all = false;
+            }
+            if tab(ui, 366., 161., "ALL PARAMETERS", *all) {
+                *all = true;
+            }
+        }
+        Page::Options => {
+            let mods = &mut app.views.mods_options;
+            if tab(ui, 236., 203., "LAUNCHER OPTIONS", !*mods) {
+                *mods = false;
+            }
+            if tab(ui, 440., 164., "MODS OPTIONS", *mods) {
+                *mods = true;
+            }
+        }
+        Page::BattlEye => {
+            tab(ui, 236., 186., "BATTLEYE STATUS", true);
+        }
+        _ => {
+            tab(ui, 236., 119., app.page.label(), true);
+        }
+    }
+}
+pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
+    if app.views.options_menu {
+        let r = rect(w - 216., 33., 216., 302.);
+        let game = format!("Game:       {}", app.game_version);
+        let version = format!("Launcher:  {} (Rust)", env!("CARGO_PKG_VERSION"));
+        if let Some(i) = menu(
+            ui,
+            "options_menu",
+            r,
+            &[
+                "Launcher Options",
+                "Feedback  ↗",
+                "Support  ↗",
+                "Bohemia Interactive  ↗",
+                "DayZ  ↗",
+                "Steam Workshop  ↗",
+                &game,
+                &version,
+            ],
+        ) {
+            if i == 0 {
+                app.page = Page::Options;
+                app.views.mods_options = false;
+            } else if i <= 5 {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    [
+                        "https://report.bistudio.com/projects/dayz",
+                        "https://support.bohemia.net/dayz",
+                        "https://www.bohemia.net/",
+                        "https://dayz.com",
+                        "https://steamcommunity.com/app/221100/workshop/",
+                    ][i - 1],
+                ));
+            }
+            app.views.options_menu = false;
+        }
+        if dismissed(ui, r.union(rect(w - 220., 0., 104., 32.))) {
+            app.views.options_menu = false;
+        }
+    }
+    if app.views.play_menu {
+        let r = rect(20., h - 121., 200., 38.);
+        if menu(ui, "play_menu", r, &["Play without mods"]).is_some() {
+            app.views.play_menu = false;
+            if !app.running {
+                app.launch(false);
+            }
+        }
+        if dismissed(ui, r.union(rect(188., h - 83., 32., 60.))) {
+            app.views.play_menu = false;
+        }
+    }
+    if app.views.show_log {
+        egui::Window::new("Launcher log")
+            .open(&mut app.views.show_log)
+            .show(ui.ctx(), |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for line in &app.log {
+                        ui.monospace(line);
+                    }
+                });
+            });
+    }
+}
+pub fn battleye(ui: &mut egui::Ui, app: &mut LauncherApp) {
+    text(ui,256.,142.,"BattlEye is an anti-cheat software preventing the use of cheats when playing the multiplayer game.",14.,TEXT);
+    text(
+        ui,
+        256.,
+        169.,
+        "Enabling the BattlEye might be required by some multiplayer servers.",
+        14.,
+        TEXT,
+    );
+    check(
+        ui,
+        258.,
+        203.,
+        "Enable BattlEye anti-cheat software",
+        &mut app.use_be,
+        "be",
+    );
+    link(
+        ui,
+        256.,
+        239.,
+        "Read BattlEye FAQ",
+        "https://www.battleye.com/support/faq/",
+    );
+    link(
+        ui,
+        256.,
+        261.,
+        "Contact BattlEye Support",
+        "https://www.battleye.com/support/",
+    );
+    text(ui, 256., 308., "BattlEye Log Messages", 16., RED_HOVER);
+    let mut y = 347.;
+    for msg in app
+        .log
+        .iter()
+        .filter(|line| line.starts_with("BE"))
+        .rev()
+        .take(8)
+    {
+        text(ui, 256., y, msg, 14., MUTED);
+        y += 19.;
+    }
+    if y == 347. {
+        text(
+            ui,
+            256.,
+            347.,
+            "There is nothing to report at this time",
+            14.,
+            Color32::from_gray(105),
+        );
+        text(
+            ui,
+            256.,
+            364.,
+            "BattlEye messages will be displayed here",
+            14.,
+            Color32::from_gray(105),
+        );
+    }
+}
+
+pub fn dlc(ui: &mut egui::Ui, app: &LauncherApp) {
+    let bar = toolbar(ui);
+    icon(
+        ui,
+        "Steam Workshop",
+        crate::gui::art::get("toolbar_button_addsteammod.png"),
+        rect(242., 126., 28., 28.),
+        WHITE,
+    );
+    text(ui, 276., 140., "Steam Store", 14., WHITE);
+    if hit(ui, rect(bar.left(), 120., 130., 40.), "store").clicked() {
+        steam_link(ui, app, "https://store.steampowered.com/dlc/221100/");
+    }
+    let entries:[(u64,&str,&[u8],&str);3]=[
+        (1151700,"DAYZ LIVONIA",crate::gui::art::get("dlc_entry_1151700.jpg"),"Explore Livonia, a forested region with rivers, villages and an underground bunker."),
+        (2968040,"DAYZ FROSTLINE",crate::gui::art::get("dlc_entry_2968040.jpg"),"Survive the cold on Sakhal, a volcanic archipelago with limited food and water."),
+        (3816030,"DAYZ BADLANDS",crate::gui::art::get("dlc_entry_3816030.jpg"),"Explore the arid Nasdara region. Check the Steam store for availability and requirements.")
+    ];
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (id, title, img, desc) in entries {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 228.), Sense::hover());
+            let y = r.top() + 10.;
+            icon(ui, title, img, rect(246., y, 350., 198.), WHITE);
+            if app.views.owned.contains(&id) {
+                icon(
+                    ui,
+                    "owned",
+                    crate::gui::art::get("owned_banner.png"),
+                    rect(496., y + 20., 100., 25.),
+                    WHITE,
+                );
+                text(ui, 547., y + 32., "Owned", 14., WHITE);
+            }
+            ui.painter().display_text(
+                pos2(616., y + 12.),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::new(20., egui::FontFamily::Name("bold".into())),
+                WHITE,
+            );
+            let max_width = (r.right() - 636.).max(100.);
+            if !super::typography::paragraph(
+                ui.painter(),
+                pos2(616., y + 47.),
+                desc,
+                max_width,
+                17.,
+                WHITE,
+            ) {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = max_width;
+                job.append(
+                    desc,
+                    0.,
+                    egui::text::TextFormat {
+                        font_id: FontId::proportional(14.),
+                        color: WHITE,
+                        line_height: Some(17.),
+                        ..Default::default()
+                    },
+                );
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(616., y + 35.), galley, WHITE);
+            }
+            if button(ui, rect(616., y + 170., 150., 28.), "OPEN STORE", true) {
+                steam_link(
+                    ui,
+                    app,
+                    &format!("https://store.steampowered.com/app/{id}/"),
+                );
+            }
+            ui.painter()
+                .rect_filled(rect(r.left(), r.bottom() - 5., r.width(), 2.), 0., RED);
+        }
+    });
+}
+
+pub(super) fn combo(ui: &mut egui::Ui, r: Rect, key: &str, choices: &[&str], index: &mut usize) {
+    let mut field =
+        ui.child_ui_with_id_source(r, egui::Layout::left_to_right(egui::Align::Center), key);
+    field.set_clip_rect(r.intersect(ui.clip_rect()));
+    field.spacing_mut().interact_size.y = r.height();
+    field.visuals_mut().widgets.inactive.weak_bg_fill = BLACK;
+    field.visuals_mut().widgets.inactive.fg_stroke.color = TEXT;
+    egui::ComboBox::from_id_source(key)
+        .width(r.width())
+        .selected_text("")
+        .show_ui(&mut field, |ui| {
+            for (i, c) in choices.iter().enumerate() {
+                ui.selectable_value(index, i, *c);
+            }
+        });
+    ui.painter()
+        .with_clip_rect(rect(r.left() + 5., r.top(), r.width() - 32., r.height()))
+        .display_text(
+            pos2(r.left() + 6., r.center().y - 1.),
+            Align2::LEFT_CENTER,
+            choices[*index],
+            FontId::proportional(14.),
+            WHITE,
+        );
+    border(ui, r, LINE);
+}
+pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
+    shade(ui, ui.max_rect(), 128);
+    let before = app.views.preferences();
+    let v = &mut app.views;
+    let w = ui.max_rect().right();
+    if v.mods_options {
+        text(ui, 256., 144., "Mods Storage", 16., RED_HOVER);
+        text(
+            ui,
+            256.,
+            193.,
+            "The location and storage of Steam Workshop mods are managed by Steam client.",
+            14.,
+            WHITE,
+        );
+        text(
+            ui,
+            256.,
+            220.,
+            format!(
+                "Local copies of Steam Workshop mods: {}",
+                app.views.copies_dir().display()
+            ),
+            14.,
+            WHITE,
+        );
+        text(ui,256.,247.,"Choose where Copy as a local mod saves new copies. Existing mods and Steam downloads stay where they are.",14.,MUTED);
+        for (x, width, label) in [
+            (339., 118., "Restore default"),
+            (216., 100., "Change..."),
+            (111., 101., "Find folder..."),
+        ] {
+            if button(ui, rect(w - x, 265., width, 25.), label, false) {
+                match label {
+                    "Find folder..." => {
+                        let dir = app.views.copies_dir();
+                        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| {
+                            std::process::Command::new("explorer.exe").arg(dir).spawn()
+                        }) {
+                            app.fail(e.to_string());
+                        }
+                    }
+                    "Change..." => {
+                        if let Some(p) = app.views.pick_folder("Local mod copies") {
+                            app.views.copies = Some(p)
+                        }
+                    }
+                    _ => app.views.copies = None,
+                }
+            }
+        }
+        text(ui, 256., 326., "Watched Folders", 16., RED_HOVER);
+        text(
+            ui,
+            256.,
+            374.,
+            "Select folders that contain DayZ mods.",
+            14.,
+            WHITE,
+        );
+        let note="Launcher will automatically detect mods in these folders and include them on the “MODS” page. Newly added mods will be marked by an auto-included label.";
+        if !super::typography::paragraph(ui.painter(), pos2(256., 406.), note, w - 279., 17., MUTED)
+        {
+            let galley =
+                ui.painter()
+                    .layout(note.into(), FontId::proportional(14.), MUTED, w - 279.);
+            ui.painter().galley(pos2(256., 393.), galley, MUTED);
+        }
+        if button(
+            ui,
+            rect(w - 292., 437., 147., 25.),
+            "Add custom folder...",
+            false,
+        ) {
+            app.local_open = true;
+        }
+        if button(
+            ui,
+            rect(w - 140., 437., 130., 25.),
+            "Add 'DayZ' folder",
+            false,
+        ) {
+            let path = app.paths.game_dir.display().to_string();
+            if !app.views.watched.contains(&path) {
+                app.views.watched.push(path);
+                mods_page::refresh(app);
+            }
+        }
+        let mut remove = None;
+        for (i, path) in app.views.watched.iter().enumerate() {
+            let cy = 488. + 28. * i as f32;
+            text(ui, 256., cy, path, 14., TEXT);
+            if button(ui, rect(w - 100., cy - 12., 90., 24.), "Remove", false) {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            app.views.watched.remove(i);
+            mods_page::refresh(app);
+        }
+        mods_page::local_dialog(ui, app);
+    } else {
+        text(ui, 256., 144., "Configuration", 16., RED_HOVER);
+        for (y, s) in [
+            (198., "Language:"),
+            (278., "Action after game start:"),
+            (316., "Default page:"),
+        ] {
+            text(ui, 256., y, s, 14., WHITE);
+        }
+        combo(
+            ui,
+            rect(413., 185., 200., 28.),
+            "language",
+            &["English (United States) (English)"],
+            &mut 0,
+        );
+        combo(
+            ui,
+            rect(413., 265., 300., 28.),
+            "after",
+            &["Do nothing", "Minimize Launcher", "Close Launcher"],
+            &mut v.after_start,
+        );
+        combo(
+            ui,
+            rect(413., 303., 200., 28.),
+            "default",
+            &["News", "Parameters", "Mods", "BattlEye", "DLC", "Servers"],
+            &mut v.default_page,
+        );
+        text(ui, 256., 412., "Compatibility", 16., RED_HOVER);
+        text(ui, 256., 565., "One-click join", 16., RED_HOVER);
+        check(
+            ui,
+            258.,
+            605.,
+            "Automatically subscribe to missing Steam Workshop mods when joining a server",
+            &mut v.auto_subscribe,
+            "auto-subscribe",
+        );
+        text(
+            ui,
+            258.,
+            637.,
+            "Applies to all servers. Recovered lists still require review.",
+            14.,
+            MUTED,
+        );
+        for (idx, (y, label)) in [
+            (239., "Minimize Launcher to tray"),
+            (357., "Use Steam client instead of the web browser"),
+            (469., "Disable Launcher's UI hardware acceleration"),
+            (511., "Use an old system dialog for the folder selection"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = match idx {
+                0 => &mut v.tray,
+                1 => &mut v.steam_links,
+                2 => &mut v.software,
+                _ => &mut v.classic,
+            };
+            check(ui, 258., y, label, selected, idx);
+            if idx == 2 && *selected {
+                text(ui, 620., y, "Applies on restart", 14., MUTED);
+            }
+        }
+    }
+    if app.views.preferences() != before {
+        if !app.safe_mode && !app.offline() {
+            app.views.save();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Parameters {
+    pub all: bool,
+    query: String,
+    favorites: Vec<String>,
+    enabled: [bool; 15],
+    values: [String; 15],
+}
+const FIELDS: [(&str, &str, bool); 15] = [
+    ("mod", "Mods", true),
+    ("window", "Force window mode", false),
+    ("name", "Profile name", true),
+    ("", "Command line", true),
+    ("par", "Parameter file", true),
+    ("filePatching", "Enable file patching", false),
+    ("doLogs", "Logging", false),
+    ("world", "World", true),
+    ("profiles", "Profile folder", true),
+    ("mission", "Mission", true),
+    ("connect", "Server address", true),
+    ("port", "Server port", true),
+    ("password", "Server Password", true),
+    ("buldozer", "Buldozer", false),
+    ("noPause", "No Pause", true),
+];
+impl Parameters {
+    pub(super) fn snapshot(&self) -> Vec<(usize, String)> {
+        self.values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.enabled[*i] && !matches!(*i, 3 | 12))
+            .map(|(i, v)| (i, v.clone()))
+            .collect()
+    }
+    pub(super) fn restore(&mut self, items: &[(usize, String)]) {
+        for (i, value) in items {
+            if *i < FIELDS.len() && !matches!(*i, 3 | 12) {
+                self.enabled[*i] = true;
+                self.values[*i] = value.clone();
+            }
+        }
+    }
+    pub fn command_enabled(&self) -> bool {
+        self.enabled[3]
+    }
+    pub fn set_command(&mut self, on: bool) {
+        self.enabled[3] = on;
+    }
+    pub fn arguments(&self) -> Vec<String> {
+        FIELDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, _, input))| {
+                if !self.enabled[i] || key.is_empty() {
+                    return None;
+                }
+                let value = self.values[i].trim();
+                if !input || (*key == "noPause" && value.is_empty()) {
+                    Some(format!("-{key}"))
+                } else if value.is_empty() {
+                    None
+                } else {
+                    Some(format!("-{key}={value}"))
+                }
+            })
+            .collect()
+    }
+}
+pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
+    let bar = toolbar(ui);
+    let p = &mut app.views.params;
+    let stroke = Stroke::new(2.0_f32, WHITE);
+    let arc: Vec<_> = (0..18)
+        .map(|i| {
+            let a = -2.7 + i as f32 * 0.26;
+            pos2(256. + a.cos() * 6., 140. + a.sin() * 6.)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(arc, stroke));
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![pos2(248., 133.), pos2(255., 140.), pos2(248., 140.)],
+        WHITE,
+        Stroke::NONE,
+    ));
+    text(ui, 274., 140., "Restore defaults", 14., WHITE);
+    if hit(ui, rect(236., 120., 170., 40.), "restore").clicked() {
+        p.enabled.fill(false);
+        p.values.fill(String::new());
+        app.params_text.clear();
+        p.query.clear();
+    }
+    if p.all {
+        search(
+            ui,
+            rect(bar.right() - 253., 124., 250., 32.),
+            &mut p.query,
+            "Search parameters (Ctrl+F)",
+        );
+    }
+    let area = egui::ScrollArea::vertical().id_source(("parameters", p.all));
+    #[cfg(debug_assertions)]
+    let area = super::screenshots::scroll(area, app.captures.as_ref());
+    let mut changed = false;
+    area.show(ui, |ui| {
+        let q = if p.all {
+            p.query.to_lowercase()
+        } else {
+            String::new()
+        };
+        for (i, (key, label, field)) in FIELDS.into_iter().enumerate() {
+            let fav = p.favorites.iter().any(|s| s == key);
+            if !p.all && !fav {
+                continue;
+            }
+            if p.all && q.is_empty() {
+                if let Some(title) = match i {
+                    0 => Some("Basic"),
+                    4 => Some("Advanced"),
+                    10 => Some("Client"),
+                    13 => Some("Author"),
+                    _ => None,
+                } {
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2(
+                            ui.available_width(),
+                            match i {
+                                0 => 51.,
+                                4 => 52.,
+                                _ => 50.,
+                            },
+                        ),
+                        Sense::hover(),
+                    );
+                    shade(ui, r, 85);
+                    text(ui, 256., r.center().y - 2., title, 16., RED);
+                }
+            }
+            if p.all && !label.to_lowercase().contains(&q) && !key.to_lowercase().contains(&q) {
+                continue;
+            }
+            let (r, res) = ui.allocate_exact_size(
+                vec2(ui.available_width(), if i == 3 { 86. } else { 40. }),
+                Sense::hover(),
+            );
+            let y = r.center().y;
+            shade(
+                ui,
+                rect(r.left(), r.top(), r.width(), r.height() - 1.),
+                if res.hovered() { 210 } else { 85 },
+            );
+            if res.hovered() || ui.rect_contains_pointer(r) {
+                let star = rect(238., y - 15., 35., 30.);
+                text(ui, 246., y, if fav { "★" } else { "☆" }, 18., TEXT);
+                if hit(ui, star, ("favorite", i)).clicked() {
+                    changed = true;
+                    if fav {
+                        p.favorites.retain(|s| s != key);
+                    } else {
+                        p.favorites.push(key.into());
+                    }
+                }
+            }
+            ui.painter().display_text(
+                pos2(512., y - if p.all && i != 3 { 1. } else { 0. }),
+                Align2::RIGHT_CENTER,
+                format!("{label}:"),
+                FontId::proportional(14.),
+                WHITE,
+            );
+            let check_rect = rect(525., y - 10., 20., 20.);
+            shade(ui, check_rect, 140);
+            border(ui, check_rect, TEXT);
+            if hit(ui, check_rect, ("enabled", i)).clicked() {
+                p.enabled[i] = !p.enabled[i];
+            }
+            if p.enabled[i] {
+                text(ui, 529., y, "✓", 15., WHITE);
+            }
+            if !field {
+                continue;
+            }
+            let field_rect = rect(558., if i == 3 { r.top() + 1. } else { y - 13. }, 300., 26.);
+            let value = if i == 3 {
+                &mut app.params_text
+            } else {
+                &mut p.values[i]
+            };
+            let mut child = ui.child_ui_with_id_source(
+                field_rect,
+                egui::Layout::left_to_right(egui::Align::Center),
+                ("value", i),
+            );
+            shade(ui, field_rect, if p.enabled[i] { 225 } else { 95 });
+            if child
+                .add(
+                    egui::TextEdit::singleline(value)
+                        .password(i == 12)
+                        .desired_width(if matches!(i, 0 | 4 | 7 | 8 | 9 | 11 | 14) {
+                            250.
+                        } else {
+                            290.
+                        })
+                        .frame(false)
+                        .text_color(TEXT),
+                )
+                .changed()
+            {
+                p.enabled[i] = true;
+            }
+            if matches!(i, 0 | 4 | 8 | 9) {
+                shade(ui, rect(837., y - 13., 21., 26.), 113);
+                border(ui, rect(837., y - 13., 21., 26.), LINE);
+                text(ui, 841., y, "...", 14., MUTED);
+                if hit(ui, rect(837., y - 13., 21., 26.), ("pick", i)).clicked() {
+                    let dialog = rfd::FileDialog::new().set_title(label);
+                    let picked = if i == 4 {
+                        dialog
+                            .add_filter("Parameter file", &["par", "txt"])
+                            .pick_file()
+                    } else {
+                        desktop::folder(label, app.views.classic)
+                    };
+                    if let Some(path) = picked {
+                        if i == 0 && !value.is_empty() {
+                            value.push(';');
+                            value.push_str(&path.to_string_lossy());
+                        } else {
+                            *value = path.display().to_string()
+                        }
+                        p.enabled[i] = true;
+                    }
+                }
+            }
+            if i == 7 && ui.rect_contains_pointer(r) {
+                if let Some(cursor) = ui.ctx().pointer_hover_pos() {
+                    egui::show_tooltip_at(ui.ctx(), res.id, Some(cursor + vec2(0., 58.)), |ui| {
+                        ui.set_min_width(282.);
+                        ui.label("Command line parameter: -world=");
+                        ui.add_space(7.);
+                        ui.label("Selects a game world to be loaded by default.");
+                    });
+                }
+            }
+            if i == 14 && value.is_empty() {
+                text(ui, 562., y, "-1", 14., MUTED);
+            }
+            if i == 11 {
+                for (offset, delta) in [(558., -1), (837., 1)] {
+                    if hit(ui, rect(offset, y - 13., 21., 26.), ("port", delta)).clicked() {
+                        let n = value.parse::<u16>().unwrap_or(0);
+                        *value = n.saturating_add_signed(delta).to_string();
+                        p.enabled[i] = true;
+                    }
+                }
+            }
+            if i == 11 {
+                for (x, sign) in [(569., -1.), (847., 1.)] {
+                    let c = pos2(x, y);
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            c + vec2(-sign * 3., -5.),
+                            c + vec2(sign * 2., 0.),
+                            c + vec2(-sign * 3., 5.),
+                        ],
+                        Stroke::new(1_f32, MUTED),
+                    ));
+                }
+                if value.is_empty() {
+                    text(ui, 703., y, "0", 14., MUTED);
+                }
+            }
+            if i == 7 || i == 14 {
+                chevron(ui, pos2(846., y), false, MUTED);
+                let popup = ui.id().with(("parameter-choice", i));
+                let response = hit(ui, rect(835., y - 13., 23., 26.), ("dropdown", i));
+                if response.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup));
+                }
+                egui::popup_below_widget(ui, popup, &response, |ui| {
+                    let choices: &[&str] = if i == 7 {
+                        &["empty", "chernarusplus", "enoch", "sakhal", "nasdara"]
+                    } else {
+                        &["-1", "0", "1"]
+                    };
+                    for &choice in choices {
+                        if ui.selectable_label(value == choice, choice).clicked() {
+                            *value = choice.into();
+                            p.enabled[i] = true;
+                        }
+                    }
+                });
+            }
+            if i == 3 {
+                for (line, s) in [
+                    "These parameters were passed to Launcher",
+                    "using the command line and will be passed",
+                    "through to the game.",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    text(
+                        ui,
+                        562.,
+                        r.top() + 39. + 17. * line as f32,
+                        s,
+                        14.,
+                        Color32::from_gray(90),
+                    );
+                }
+            }
+        }
+    });
+    if changed {
+        if !app.safe_mode && !app.offline() {
+            app.views.save();
+        }
+    }
+}
+pub(super) fn steam_link(ui: &egui::Ui, app: &LauncherApp, url: &str) {
+    let url = if app.views.steam_links {
+        format!("steam://openurl/{url}")
+    } else {
+        url.to_owned()
+    };
+    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn passwords_and_raw_arguments_never_enter_preferences() {
+        let mut p = Parameters::default();
+        p.enabled.fill(true);
+        p.values[12] = "secret".into();
+        assert!(!p.snapshot().iter().any(|(i, _)| matches!(i, 3 | 12)));
+    }
+    #[test]
+    fn disabled_empty_and_raw_fields_are_excluded() {
+        let mut p = Parameters::default();
+        p.enabled[1] = true;
+        p.enabled[2] = true;
+        p.enabled[3] = true;
+        p.values[8] = "Unused".into();
+        p.enabled[14] = true;
+        assert_eq!(p.arguments(), ["-window", "-noPause"]);
+        p.values[2] = "Player".into();
+        assert_eq!(p.arguments(), ["-window", "-name=Player", "-noPause"]);
+    }
+}

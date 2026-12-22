@@ -1,0 +1,43 @@
+[package]
+name = "dayz-launcher-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Windows launcher for DayZ with a live Steam server browser, Workshop verification and BattlEye support"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Smith2912/dayz-rust-launcher"
+publish = false
+
+[dependencies]
+mainline = "8.0.1"
+futures-lite = "2"
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros", "io-util"] }
+ring = "0.17"
+base64 = "0.22"
+tray-icon = { version = "0.19.3", default-features = false }
+raw-window-handle = "0.6"
+steamworks = { version = "0.13.1", features = ["raw-bindings"] }
+ssq = { version = '0.9', features = ['arma3'] }
+rfd = { version = '0.15', default-features = false }
+windows = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Storage_FileSystem", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_WindowsAndMessaging"] }
+anyhow = "1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.52"
+sysinfo = "0.30"
+url = "2"
+urlencoding = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+eframe = "0.27"
+egui = "0.27"
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
+ureq = { version = "2", features = ["json"] }
+prost = { version = "0.13", default-features = false, features = ["derive", "std"] }
+
+[profile.release]
+opt-level = 2
+
+[build-dependencies]
+image = { version = "0.24", default-features = false, features = ["ico", "png"] }
+winresource = { version = "0.1", default-features = false }

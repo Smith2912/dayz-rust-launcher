@@ -1,0 +1,1743 @@
+//! Live server browser and join review. Endpoints belong in details and search.
+use super::typography::DisplayText;
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ServerRow {
+    pub ip: String,
+    pub port: u32,
+    pub name: Option<String>,
+    pub map: String,
+    pub players: Option<u32>,
+    pub max_players: Option<u32>,
+    pub ping_ms: Option<u32>,
+    pub fav: bool,
+    pub locked: bool,
+    pub query: String,
+    pub tags: String,
+    pub version: String,
+}
+
+/// Load ip:port list from %LOCALAPPDATA%\DayZ Launcher\<file> (same cache the
+/// vanilla launcher keeps; Servers.Official.json / Servers.Monetized.json).
+pub fn load_list(file: &str) -> Vec<ServerRow> {
+    let path = crate::settings::Settings::appdata_dir().join(file);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let arr = v.as_array().cloned().unwrap_or_default();
+    arr.iter()
+        .filter_map(|e| {
+            let ip = e.get("ip_address")?.as_str()?.to_string();
+            let port = e.get("port")?.as_str()?.parse().ok()?;
+            Some(ServerRow {
+                ip,
+                port,
+                name: None,
+                map: String::new(),
+                players: None,
+                max_players: None,
+                ping_ms: None,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+impl ServerRow {
+    pub(super) fn display_name(&self) -> Option<&str> {
+        let value = self.name.as_deref()?.trim();
+        if value.is_empty()
+            || value.parse::<std::net::IpAddr>().is_ok()
+            || value.parse::<std::net::SocketAddr>().is_ok()
+        {
+            None
+        } else {
+            Some(value)
+        }
+    }
+    pub(super) fn required_dlc(&self) -> Option<(u32, &'static str)> {
+        match self.map.to_ascii_lowercase().as_str() {
+            "sakhal" => Some((2968040, "DayZ Frostline")),
+            "nasdara" => Some((3816030, "DayZ Badlands")),
+            _ => None,
+        }
+    }
+}
+
+/// Existing first-page detail lookup. A known Steam query port takes
+/// precedence over the game port fallback used for the two-column cache.
+type Info = (String, String, u32, u32, u32);
+const INFO_REQUEST: &[u8] = b"\xff\xff\xff\xffTSource Engine Query\0";
+
+fn parse_info(packet: &[u8], ping: u32) -> Option<Info> {
+    let body = packet.strip_prefix(b"\xff\xff\xff\xffI")?.get(1..)?;
+    let mut fields = body.splitn(5, |&b| b == 0);
+    let name = String::from_utf8_lossy(fields.next()?).into_owned();
+    let map = String::from_utf8_lossy(fields.next()?).into_owned();
+    fields.next()?; // game folder
+    fields.next()?; // game description
+    let numbers = fields.next()?; // little-endian app id, then players, slots, bots
+    if name.is_empty() {
+        return None;
+    }
+    Some((
+        name,
+        map,
+        *numbers.get(2)? as u32,
+        *numbers.get(3)? as u32,
+        ping,
+    ))
+}
+
+fn a2s_once(ip: &str, port: u16) -> Option<Info> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(1200)))
+        .ok()?;
+    sock.connect((ip.parse::<std::net::Ipv4Addr>().ok()?, port))
+        .ok()?;
+    let t0 = Instant::now();
+    sock.send(INFO_REQUEST).ok()?;
+    let mut buf = [0u8; 1400];
+    let mut n = sock.recv(&mut buf).ok()?;
+    if n == 9 && buf.starts_with(b"\xff\xff\xff\xffA") {
+        let mut request = INFO_REQUEST.to_vec();
+        request.extend_from_slice(&buf[5..9]);
+        sock.send(&request).ok()?;
+        n = sock.recv(&mut buf).ok()?;
+    }
+    parse_info(&buf[..n], t0.elapsed().as_millis() as u32)
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    const REPLY: &[u8] =
+        b"\xff\xff\xff\xffI\x11Test server\0Livonia\0dayz\0DayZ\0\x34\x12\x07\x3c\0";
+    #[test]
+    fn validate_direct_connection() {
+        assert_eq!(address("127.0.0.1", ""), Some(("127.0.0.1".into(), 2302)));
+        assert_eq!(address("127.0.0.1:4502", "2302").unwrap().1, 4502);
+        assert_eq!(
+            direct_address("127.0.0.1:2302/27016", ""),
+            Some(("127.0.0.1".into(), 2302, Some(27016)))
+        );
+        assert!(direct_address("127.0.0.1/0", "2302").is_none());
+        for bad in [
+            "-mod=@foo",
+            "127.0.0.1:0",
+            "0.0.0.0",
+            "127.0.0.1:65536",
+            "127.0.0.1 -server",
+        ] {
+            assert!(address(bad, "2302").is_none())
+        }
+    }
+    #[test]
+    fn truncated_fields_never_become_counts() {
+        for n in 0..REPLY.len() - 1 {
+            assert!(parse_info(&REPLY[..n], 0).is_none());
+        }
+        assert_eq!(
+            parse_info(REPLY, 42),
+            Some(("Test server".into(), "Livonia".into(), 7, 60, 42))
+        );
+    }
+    #[test]
+    fn local_browser_challenge_round_trip() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            let mut buf = [0; 64];
+            let (n, peer) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\0");
+            server.send_to(b"\xff\xff\xff\xffAABCD", peer).unwrap();
+            let (n, reply_peer) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(reply_peer, peer);
+            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\0ABCD");
+            server.send_to(REPLY, peer).unwrap();
+        });
+        let reply = a2s_once("127.0.0.1", port).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            (reply.0, reply.1, reply.2, reply.3),
+            ("Test server".into(), "Livonia".into(), 7, 60)
+        );
+    }
+}
+
+fn ping_color(ping: u32) -> egui::Color32 {
+    match ping {
+        0..=100 => egui::Color32::from_rgb(0x00, 0xFF, 0xAA),
+        101..=200 => egui::Color32::from_rgb(0xD9, 0xD9, 0x26),
+        _ => RED,
+    }
+}
+
+pub(super) use super::browser::{Browser, ServerList};
+use super::{widgets::*, *};
+pub fn tabs(ui: &egui::Ui, app: &mut LauncherApp) {
+    let mut x = 236.;
+    let scale = ((ui.max_rect().width() - 236.) / 749.).min(1.);
+    for (list, label, width) in ServerList::ALL {
+        let width = width * scale;
+        if tab(ui, x, width, label, app.tab == list) && app.tab != list {
+            app.search.clear();
+            app.browser.criteria = Default::default();
+            app.browser.flags = Default::default();
+            app.browser.choices = Default::default();
+            list.refresh(app);
+        }
+        x += width + 1.;
+    }
+}
+fn panel(ui: &egui::Ui, r: Rect, color: Color32) {
+    ui.painter().rect_filled(r, 0., color);
+}
+fn row(
+    ui: &mut egui::Ui,
+    s: &mut ServerRow,
+    i: usize,
+    app_selected: &mut Option<usize>,
+    open: &mut bool,
+) -> (bool, bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let c = r.center().y;
+    let end = r.right();
+    let selected = *app_selected == Some(i);
+    let res = hit(ui, rect(279., r.top(), end - 455., 42.), ("row", i));
+    let arrow = hit(ui, rect(end - 64., r.top(), 56., 42.), ("arrow", i));
+    let hovered = ui.rect_contains_pointer(r);
+    if selected {
+        panel(ui, r, Color32::from_gray(51));
+    } else {
+        shade(ui, rect(r.left(), r.top(), r.width(), 41.), 152);
+    }
+    let star = rect(247., c - 9., 18., 18.);
+    if s.fav {
+        icon(
+            ui,
+            "favorite",
+            crate::gui::art::get("favorite.png"),
+            star,
+            WHITE,
+        );
+    } else {
+        icon(
+            ui,
+            "empty-star",
+            crate::gui::art::get("not_favorite.png"),
+            star,
+            Color32::from_gray(78),
+        );
+    }
+    let toggled = hit(ui, star.expand(5.), ("star", i)).clicked();
+    if toggled {
+        s.fav = !s.fav;
+    }
+    let tint = |yes| if yes { WHITE } else { Color32::from_gray(63) };
+    icon(
+        ui,
+        "lock",
+        crate::gui::art::get("password.png"),
+        rect(280., c - 8., 18., 18.),
+        tint(s.locked),
+    );
+    icon(
+        ui,
+        "modded",
+        crate::gui::art::get("modded.png"),
+        rect(311., c - 8., 18., 18.),
+        tint(s.tags.split(',').any(|tag| tag == "mod")),
+    );
+    icon(
+        ui,
+        "be",
+        crate::gui::art::get("serverbrowser_battleye.png"),
+        rect(341., c - 8., 18., 18.),
+        tint(s.tags.contains("battleye")),
+    );
+    let status = if s.display_name().is_some() {
+        Color32::from_rgb(0, 255, 170)
+    } else {
+        MUTED
+    };
+    ui.painter().circle_filled(pos2(385., c), 8., status);
+    let label = s.display_name().unwrap_or("Server name unavailable");
+    if res.hovered() {
+        res.clone().on_hover_text(label);
+    }
+    ui.painter()
+        .with_clip_rect(rect(402., r.top(), (end - 941.).max(40.), 42.))
+        .display_text(
+            pos2(406., c - 1.),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(14.),
+            TEXT,
+        );
+    let center = |x: f32, label: &str, color| {
+        ui.painter().display_text(
+            pos2(end - x, c - 1.),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.),
+            color,
+        );
+    };
+    center(465., &s.map, TEXT);
+    if let Some(day) = s.day() {
+        let time = rect(end - 376., c - 9., 18., 18.);
+        if day {
+            icon(
+                ui,
+                "day",
+                crate::gui::art::get("day_slow.png"),
+                time,
+                TEXT,
+            );
+        } else {
+            icon(
+                ui,
+                "night",
+                crate::gui::art::get("night_slow.png"),
+                time,
+                TEXT,
+            );
+        }
+    }
+    let num = |n: Option<u32>| n.map(|v| v.to_string()).unwrap_or_else(|| "–".into());
+    center(
+        288.,
+        &format!("{} / {}", num(s.players), num(s.max_players)),
+        TEXT,
+    );
+    if let Some(ping) = s.ping_ms {
+        center(210., &format!("{ping} ms"), ping_color(ping));
+    }
+    chevron(ui, pos2(end - 31., c), selected, TEXT);
+    if res.clicked() || arrow.clicked() {
+        *app_selected = if selected { None } else { Some(i) };
+    }
+    let join = hovered && button(ui, rect(end - 170., c - 14., 117., 28.), "JOIN", true);
+    if selected {
+        let (detail, _) = ui.allocate_exact_size(vec2(r.width(), 255.), Sense::hover());
+        panel(
+            ui,
+            rect(
+                detail.left(),
+                detail.top(),
+                detail.width(),
+                detail.height() - 1.,
+            ),
+            Color32::from_gray(51),
+        );
+        panel(
+            ui,
+            rect(700., detail.top() + 20., end - 705., 225.),
+            Color32::from_gray(26),
+        );
+        let y = detail.top() + 32.;
+        text(ui, 416., y, "Mods:", 14., MUTED);
+        text(
+            ui,
+            466.,
+            y,
+            if s.tags.split(',').any(|tag| tag == "mod") {
+                "Modded"
+            } else {
+                "Unknown"
+            },
+            14.,
+            RED_HOVER,
+        );
+        if button(ui, rect(568., y - 13., 112., 27.), "More details...", false) {
+            *open = true;
+        }
+        details(ui, s, 456., y + 40., false);
+    }
+    (toggled, join || res.double_clicked())
+}
+fn details(ui: &egui::Ui, s: &ServerRow, x: f32, y: f32, full: bool) {
+    let tag = |k: &str| {
+        s.tags
+            .split(',')
+            .find_map(|v| v.strip_prefix(k))
+            .and_then(|v| v.parse::<f32>().ok())
+            .map_or("–".into(), |v| format!("{v}x"))
+    };
+    let mut fields = vec![];
+    if full {
+        fields.push((
+            "BattlEye protected:",
+            if s.tags.contains("battleye") {
+                "Protected"
+            } else {
+                "Unknown"
+            }
+            .to_owned(),
+        ));
+        fields.push((
+            "Password required:",
+            if s.locked {
+                "Protected by password"
+            } else {
+                "No"
+            }
+            .to_owned(),
+        ));
+        fields.push(("Map:", s.map.clone()));
+    }
+    fields.extend([
+        (
+            "Server Type:",
+            if s.tags.contains("privHive") {
+                "Private"
+            } else {
+                "–"
+            }
+            .into(),
+        ),
+        (
+            "Mode:",
+            if s.tags.contains("no3rd") {
+                "1st Person"
+            } else if !s.tags.is_empty() {
+                "3rd & 1st Person"
+            } else {
+                "–"
+            }
+            .into(),
+        ),
+        (
+            "DLCs:",
+            s.required_dlc().map_or("–", |(_, name)| name).into(),
+        ),
+        ("Day Acceleration:", tag("etm")),
+        ("Night Acceleration:", tag("entm")),
+        ("IP Address:", format!("{} : {}", s.ip, s.port)),
+    ]);
+    if !full {
+        let required = s
+            .version
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v >= 100)
+            .map(|v| if v >= 100_000_000 { v / 1_000_000 } else { v })
+            .map(|v| format!("{}.{:02}", v / 100, v % 100))
+            .unwrap_or_else(|| s.version.split('.').take(2).collect::<Vec<_>>().join("."));
+        fields.push((
+            "Required Version:",
+            if required.is_empty() {
+                required
+            } else {
+                format!("{required}.*")
+            },
+        ));
+    }
+    for (i, (key, value)) in fields.iter().enumerate() {
+        let step = if full && ui.ctx().screen_rect().height() < 763. {
+            23.
+        } else {
+            27.
+        };
+        let cy = y + step * i as f32
+            - if full && i <= 1 {
+                if i == 0 {
+                    6.
+                } else {
+                    2.
+                }
+            } else {
+                0.
+            };
+        ui.painter().display_text(
+            pos2(x, cy),
+            Align2::RIGHT_CENTER,
+            key,
+            FontId::proportional(14.),
+            MUTED,
+        );
+        let image = match *key {
+            "BattlEye protected:" if s.tags.contains("battleye") => Some((
+                "be",
+                crate::gui::art::get("serverbrowser_battleye.png"),
+            )),
+            "Password required:" if s.locked => Some((
+                "lock",
+                crate::gui::art::get("password.png"),
+            )),
+            "Mode:" if !s.tags.is_empty() => Some((
+                "perspective",
+                crate::gui::art::get("diff-3pv.png"),
+            )),
+            _ => None,
+        };
+        if let Some((name, bytes)) = image {
+            icon(ui, name, bytes, rect(x + 10., cy - 8., 16., 16.), WHITE);
+        }
+        text(
+            ui,
+            x + if image.is_some() { 30. } else { 10. },
+            cy,
+            value,
+            14.,
+            WHITE,
+        );
+    }
+}
+fn direct_address(host: &str, port: &str) -> Option<(String, u16, Option<u16>)> {
+    let (host, query) = match host.trim().split_once('/') {
+        Some((host, q)) => (host, Some(q.parse::<std::num::NonZeroU16>().ok()?.get())),
+        None => (host, None),
+    };
+    let (ip, port) = address(host, port)?;
+    Some((ip, port, query))
+}
+fn address(host: &str, port: &str) -> Option<(String, u16)> {
+    let (host, port) = host
+        .trim()
+        .split_once(':')
+        .unwrap_or((host.trim(), port.trim()));
+    let port = if port.is_empty() {
+        2302
+    } else {
+        port.parse::<std::num::NonZeroU16>().ok()?.get()
+    };
+    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
+    if ip.is_multicast() || ip.is_unspecified() || ip.is_broadcast() {
+        return None;
+    }
+    Some((ip.to_string(), port))
+}
+pub(super) fn connect(app: &mut LauncherApp, row: ServerRow) {
+    connect_with_setup(app, row, None)
+}
+pub(super) fn connect_with_setup(app: &mut LauncherApp, row: ServerRow, setup: Option<Vec<u64>>) {
+    if app.running {
+        app.fail("DayZ is already running.");
+        return;
+    }
+    let Ok(port) = u16::try_from(row.port) else {
+        app.fail("Invalid server port.");
+        return;
+    };
+    if address(&row.ip, &row.port.to_string()).is_none() {
+        app.fail("Invalid server address.");
+        return;
+    }
+    let reviewed = app.browser.mods;
+    app.direct_open = false;
+    app.browser.mods = false;
+    app.session.last_host = row.ip.clone();
+    app.session.last_port = port.to_string();
+    let snapshot = if reviewed {
+        app.review
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
+    } else {
+        None
+    };
+    let order = setup.as_ref().and(snapshot.as_ref());
+    if setup.is_some() && order.is_none() {
+        app.fail("Server requirements changed. Retry Join.");
+        return;
+    }
+    app.launch_to(
+        order.is_none_or(|req| !req.items.is_empty()),
+        Some((&row.ip, port)),
+        setup.unwrap_or_default(),
+        order,
+    );
+    if app.running {
+        app.pending_join = Some((row, snapshot));
+    }
+}
+fn modal(ctx: &egui::Context, id: &str, body: impl FnOnce(&mut egui::Ui, Rect)) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(id))
+        .fixed_pos(screen.min)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            shade(ui, r, 172);
+            body(ui, r);
+        });
+}
+fn direct(ctx: &egui::Context, app: &mut LauncherApp) {
+    modal(ctx, "direct", |ui, screen| {
+        let r = Rect::from_center_size(screen.center(), vec2(402., 202.));
+        let x = r.left();
+        let y = r.top();
+        panel(ui, r, Color32::from_gray(17));
+        border(ui, r, LINE);
+        text(ui, x + 8., y + 19., "Direct connect", 16., WHITE);
+        for direction in [-1., 1.] {
+            let c = pos2(x + 382., y + 19.);
+            ui.painter().line_segment(
+                [c + vec2(-6., -5. * direction), c + vec2(6., 5. * direction)],
+                Stroke::new(2.5_f32, WHITE),
+            );
+        }
+        for (i, label) in ["IP Address:", "Port:", "Add to favorites:"]
+            .iter()
+            .enumerate()
+        {
+            text(ui, x + 8., y + 51. + 33. * i as f32, label, 14., TEXT);
+        }
+        let addr = input(
+            ui,
+            rect(x + 122., y + 36., 280., 30.),
+            &mut app.server_ip,
+            "IPv4 or IP:game port/query port",
+            "ip",
+        );
+        if addr.has_focus() {
+            border(ui, rect(x + 122., y + 36., 280., 30.), RED);
+        }
+        if app.browser.focus_ip {
+            addr.request_focus();
+            app.browser.focus_ip = false;
+        }
+        input(
+            ui,
+            rect(x + 122., y + 71., 80., 27.),
+            &mut app.server_port,
+            "2302",
+            "port",
+        );
+        check(
+            ui,
+            x + 119.,
+            y + 119.,
+            "",
+            &mut app.browser.add_fav,
+            "favorite",
+        );
+        if app.browser.invalid_address {
+            text(
+                ui,
+                x + 10.,
+                y + 167.,
+                "Enter a valid IPv4 and port",
+                14.,
+                RED_HOVER,
+            );
+        }
+        if button(ui, rect(x + 201., y + 151., 95., 35.), "Connect", true)
+            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            if let Some((ip, port, query)) = direct_address(&app.server_ip, &app.server_port) {
+                app.review.password.clear();
+                let mut row = app.direct_row(ip, port);
+                if let Some(query) = query {
+                    row.query = format!("{}:{query}", row.ip);
+                }
+                if app.browser.add_fav
+                    && !app
+                        .browser
+                        .favorites
+                        .iter()
+                        .any(|s| s.ip == row.ip && s.port == row.port)
+                {
+                    row.fav = true;
+                    app.browser.favorites.push(row.clone());
+                    app.save_session();
+                    if app.tab == ServerList::Favorites {
+                        app.servers = app.browser.favorites.clone();
+                    }
+                }
+                app.begin_join(row);
+            } else {
+                app.browser.invalid_address = true
+            }
+        }
+        if button(ui, rect(x + 306., y + 151., 85., 35.), "Cancel", false)
+            || hit(ui, rect(x + 360., y, 42., 35.), "close").clicked()
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            app.direct_open = false;
+        }
+    });
+}
+fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
+    let Some(s) = app
+        .review
+        .row
+        .clone()
+        .or_else(|| app.selected.and_then(|i| app.servers.get(i)).cloned())
+    else {
+        app.browser.mods = false;
+        return;
+    };
+    if app.review.target.is_none() {
+        app.query_requirements(&s);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        && app.review.editing_source.is_none()
+        && app.review.discovery.is_none()
+    {
+        app.browser.mods = false;
+        return;
+    }
+    let data = app.review.result.clone();
+    let loading = data.is_none() && !app.offline();
+    if loading {
+        ctx.request_repaint_after(std::time::Duration::from_millis(25));
+    }
+    let req = data.as_ref().and_then(|v| v.as_ref().ok());
+    let ready = req.is_some_and(|r| r.ready());
+    let count = req.map_or(0, |r| r.items.len());
+    use review::ListStatus;
+    let status = req.map(|r| r.status);
+    let warning = matches!(
+        status,
+        Some(
+            ListStatus::TailCut
+                | ListStatus::Advertised
+                | ListStatus::Recovered { .. }
+                | ListStatus::Suggested { .. }
+        )
+    );
+    let mut source_message = match status {
+        Some(ListStatus::Manifest { advertised }) => Some(format!(
+            "Owner manifest · {count} mods, {} added to the server reply.",
+            count - advertised
+        )),
+        Some(ListStatus::Recovered { advertised }) => Some(format!(
+            "Recovered {} of {count} mods from verified history. Check the order before joining.",
+            count - advertised
+        )),
+        Some(ListStatus::Suggested { source, .. }) => Some(if req.is_some_and(|r| r.overflow) {
+            format!("{count} mods · {source}. Server overflow. Review for omissions.")
+        } else {
+            format!("{count} mods with IDs suggested by {source}. Review before joining.")
+        }),
+        Some(ListStatus::Confirmed) => {
+            Some(format!("{count} mods match your last confirmed join."))
+        }
+        Some(ListStatus::TailCut) => Some(format!(
+            "Received all {count} mod records. The reply ended early. Review the list."
+        )),
+        Some(ListStatus::HistoryOnly) => Some(format!(
+            "Server unavailable. Showing {count} previously verified mods for reference."
+        )),
+        Some(ListStatus::ManifestUnavailable) => {
+            Some("Manifest unavailable or expired. Retry or update the manifest URL.".to_string())
+        }
+        Some(ListStatus::ManifestConflict) => {
+            Some("The manifest conflicts with the server list. Check the manifest URL.".to_string())
+        }
+        Some(ListStatus::Advertised) => Some(format!(
+            "Received all {count} listed mods directly. The server flagged possible omissions."
+        )),
+        Some(ListStatus::SteamUnavailable { first, count: bad }) => req.map(|r| {
+            let item = &r.items[first];
+            let name: String = item.name.chars().take(27).collect();
+            format!(
+                "{count} IDs found. Steam could not verify {bad}. Check #{} {name} ({})",
+                first + 1,
+                item.id.unwrap_or_default()
+            )
+        }),
+        Some(ListStatus::Incomplete) => req.map(|r| {
+            let known = r.items.iter().filter(|m| m.id.is_some()).count();
+            if let Some(pos) = r.items.iter().position(|m| m.id.is_none()) {
+                format!(
+                    "{known} of {} IDs available. Check mod #{} or import a complete list.",
+                    r.minimum.unwrap_or(count),
+                    pos + 1
+                )
+            } else {
+                format!("Received {known} mods. Retry or supply the owner's complete list.")
+            }
+        }),
+        _ => None,
+    };
+    let missing = req.map_or_else(Default::default, |r| app.missing(r));
+    let downloading = missing.iter().any(|id| app.steam.busy(*id));
+    let store = s.required_dlc().filter(|(id, _)| {
+        app.steam
+            .client
+            .as_ref()
+            .is_some_and(|c| !c.apps().is_subscribed_app(steamworks::AppId(*id)))
+    });
+    use review::join::Decision;
+    let mut blocked = false;
+    let subscriptions = app.review.pending_subscriptions.len();
+    let confirm_note = if subscriptions == 1 {
+        "Subscribe to one Steam Workshop item, verify the files and join.".to_owned()
+    } else {
+        format!("Subscribe to {subscriptions} Steam Workshop items, verify the files and join.")
+    };
+
+    if let Some(Err(error)) = &data {
+        source_message = Some(format!(
+            "Server check failed. {}",
+            error.chars().take(85).collect::<String>()
+        ));
+    }
+    if let Some(req) = req {
+        let automatic = std::mem::take(&mut app.review.automatic);
+        let needs_consent = subscriptions > 0;
+        let decision = review::join::decide(
+            &s,
+            req,
+            &app.game_version,
+            app.use_be,
+            store.is_none(),
+            needs_consent,
+            app.views.auto_subscribe && !app.safe_mode,
+        );
+        match decision {
+            Decision::Block(reason) => {
+                source_message = Some(reason.to_owned());
+                blocked = true;
+            }
+            Decision::Launch
+                if automatic && !app.running && !app.offline() && !app.review.imported =>
+            {
+                app.review_action(&s, true);
+                return;
+            }
+            _ => {}
+        }
+        if !blocked && ready && s.locked && app.review.password.is_empty() {
+            source_message = Some("Enter the server password to continue.".to_owned());
+        }
+    }
+    modal(ctx, "server-mods", |ui, screen| {
+        let r = screen.shrink2(vec2(((screen.width() - 960.) / 2.).max(12.), 20.));
+        let x = r.left();
+        let y = r.top();
+        let w = r.width();
+        panel(ui, r, Color32::from_gray(17));
+        border(ui, r, LINE);
+        text(
+            ui,
+            x + 7.,
+            y + 19.,
+            s.display_name().unwrap_or("Server name unavailable"),
+            16.,
+            WHITE,
+        );
+        panel(
+            ui,
+            rect(x, y + 37., w, 35.),
+            if (ready && !warning && !blocked) || loading {
+                LINE
+            } else if warning {
+                Color32::from_rgb(108, 62, 9)
+            } else {
+                Color32::from_rgb(128, 0, 0)
+            },
+        );
+        text(
+            ui,
+            x + 6.,
+            y + 54.,
+            if let Some(error) = &app.review.source_error {
+                error
+            } else if app.review.editing_source.is_some() {
+                "Use a trusted HTTPS manifest from this server’s owner."
+            } else if loading {
+                "Retrieving server requirements…"
+            } else if let Some(message) = &source_message {
+                message
+            } else if req.is_some_and(|r| r.verified) {
+                "Official server signature verified"
+            } else if app.review.imported {
+                "Imported list · confirm the server owner's load order"
+            } else if ready {
+                "Server requirements received"
+            } else if data.is_some() {
+                "Server did not return a usable mod list. Retry or import a complete list."
+            } else {
+                "Server mod data is unavailable, list of required mods might be incomplete"
+            },
+            14.,
+            WHITE,
+        );
+        if s.locked {
+            text(ui, r.right() - 337., y + 54., "Password:", 14., WHITE);
+            ui.put(
+                rect(r.right() - 246., y + 41., 232., 27.),
+                egui::TextEdit::singleline(&mut app.review.password)
+                    .password(true)
+                    .hint_text("Server password"),
+            );
+        }
+        // Keep the action area reachable even at minimum window height.
+        let middle = Rect::from_min_max(pos2(x, y + 72.), pos2(r.right(), r.bottom() - 234.));
+        let mut inner =
+            ui.child_ui_with_id_source(middle, egui::Layout::top_down(egui::Align::Min), "body");
+        super::widgets::scroll(&mut inner);
+        egui::ScrollArea::vertical()
+            .id_source(("server-review", app.browser.more))
+            .auto_shrink([false, false])
+            .show(&mut inner, |ui| {
+                let y = ui.cursor().top() - 72.;
+                let compact = if middle.height() < 417. { 48. } else { 0. };
+                let top = if app.browser.more {
+                    details(ui, &s, x + 181., y + 96., true);
+                    if button(
+                        ui,
+                        rect(x + 7., y + 326. - compact, 90., 34.),
+                        "Show less",
+                        false,
+                    ) {
+                        app.browser.more = false;
+                    }
+                    y + 381. - compact
+                } else {
+                    let summary = rect(x + 7., y + 77., w - 14., 34.);
+                    border(ui, summary, LINE);
+                    icon(
+                        ui,
+                        "ip",
+                        crate::gui::art::get("sb_ip.png"),
+                        rect(x + 14., y + 85., 18., 18.),
+                        TEXT,
+                    );
+                    text(
+                        ui,
+                        x + 40.,
+                        y + 94.,
+                        format!("{} : {}", s.ip, s.port),
+                        14.,
+                        WHITE,
+                    );
+                    icon(
+                        ui,
+                        "map",
+                        crate::gui::art::get("sb_map.png"),
+                        rect(x + 202., y + 85., 18., 18.),
+                        TEXT,
+                    );
+                    text(ui, x + 232., y + 94., &s.map, 14., WHITE);
+                    if button(
+                        ui,
+                        rect(r.right() - 94., y + 78., 86., 32.),
+                        "Show more",
+                        false,
+                    ) {
+                        app.browser.more = true;
+                    }
+                    y + 128.
+                };
+                panel(ui, rect(x, top, w, 42.), LINE);
+                text(
+                    ui,
+                    x + 7.,
+                    top + 21.,
+                    "Content required by server",
+                    14.,
+                    TEXT,
+                );
+                if let Some(req)=req{
+                    let count=req.items.len().max(1);
+                    panel(ui,rect(x,top+42.,w,32.*count as f32),Color32::from_gray(35));
+                    if req.items.is_empty(){text(ui,x+14.,top+58.,if ready{"No additional Workshop mods required"}else{"No usable mod records received"},14.,TEXT);}
+                    let first=((ui.clip_rect().top()-top-42.)/32.).floor().max(0.) as usize;
+                    for (i,item) in req.items.iter().enumerate().skip(first){
+                        let cy=top+58.+32.*i as f32;
+                        if cy+16.<ui.clip_rect().top(){continue}
+                        if cy-16.>ui.clip_rect().bottom(){break}
+                        let state=match item.id{None=>"ID unavailable",Some(_) if matches!(status,Some(ListStatus::SteamUnavailable{first,..}) if i==first)=>"Unverified",Some(id) if app.steam.busy(id)=>"Downloading…",Some(id) if missing.contains(&id)=>"Not installed",_=>"Installed"};
+                        ui.painter().with_clip_rect(rect(x+10.,cy-15.,w-235.,30.)).display_text(pos2(x+14.,cy),Align2::LEFT_CENTER,&item.name,FontId::proportional(14.),TEXT);
+                        text(ui,r.right()-210.,cy,state,14.,if state=="Installed"{TEXT}else{RED_HOVER});
+                        if let Some(id)=item.id{
+                            if button(ui,rect(r.right()-90.,cy-13.,82.,26.),"Workshop",false){super::pages::steam_link(ui,app,&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));}
+                        }
+                    }
+                    ui.allocate_space(vec2(w,top+42.+count as f32*32.-(y+72.)));
+                }else{
+                panel(ui, rect(x, top + 42., w, 66.), Color32::from_gray(35));
+                ui.painter().display_text(
+                    pos2(r.center().x, top + 62.),
+                    Align2::CENTER_CENTER,
+                    if loading{"Checking server…"}else{"Mod list unavailable"},
+                    FontId::proportional(14.),
+                    MUTED,
+                );
+                ui.painter().display_text(
+                    pos2(r.center().x, top + 94.),
+                    Align2::CENTER_CENTER,
+                    "The list of required mods might be incomplete",
+                    FontId::proportional(14.),
+                    RED,
+                );
+                ui.allocate_space(vec2(w, top + 108. - (y + 72.)));}
+            });
+        let bottom = r.bottom();
+        ui.painter()
+            .hline(r.x_range(), bottom - 234., Stroke::new(1_f32, LINE));
+        let offline = app.offline();
+        if let Some(editor) = app.review.discovery.as_mut() {
+            let left = x + 18.;
+            let top = bottom - 234.;
+            let waiting = editor.poll();
+            if waiting {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            use review::discovery::Mode;
+            let mode = app.peers.mode();
+            text(
+                ui,
+                left,
+                top + 21.,
+                match mode {
+                    Mode::Off => "Peer discovery  ·  Off",
+                    Mode::Lan => "Peer discovery  ·  Local network",
+                    Mode::Internet => "Peer discovery  ·  Internet and local network",
+                },
+                16.,
+                WHITE,
+            );
+            text(ui,left,top+46.,"Peers see your IP and a server fingerprint. Internet mode also uses the public BitTorrent DHT.",14.,MUTED);
+            for (offset, width, label, choice) in [
+                (0., 120., "Off", Mode::Off),
+                (132., 180., "Local network", Mode::Lan),
+                (324., 210., "Internet + local network", Mode::Internet),
+            ] {
+                if button(
+                    ui,
+                    rect(left + offset, top + 65., width, 33.),
+                    label,
+                    mode == choice,
+                ) && !offline
+                    && !app.safe_mode
+                    && choice != mode
+                {
+                    match app.peers.configure(choice) {
+                        Ok(()) => {
+                            app.review.target = None;
+                            app.query_requirements(&s);
+                            return;
+                        }
+                        Err(e) => editor.message = e.to_string(),
+                    }
+                }
+            }
+            if app.safe_mode {
+                editor.message = "Peer discovery is disabled in safe mode.".into();
+            }
+            let eligible = editor.public_server();
+            let private_note = "This server is excluded from peer lookups and sharing. Local recovery is still available.";
+            if let Some((at, ids)) = &editor.last {
+                let mins = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .saturating_sub(*at)
+                    / 60;
+                text(ui,left,top+119.,format!("Last setup · {} mods · {mins} min ago. Confirm only if you reached gameplay on this server.",ids.len()),14.,WHITE);
+                text(
+                    ui,
+                    left,
+                    top + 141.,
+                    if eligible {
+                        "Sharing publishes this signed order and launch time while open, up to 24 hours. Off stops all sharing."
+                    } else {
+                        private_note
+                    },
+                    14.,
+                    MUTED,
+                );
+                if !waiting && !app.running && !offline {
+                    let save = button(
+                        ui,
+                        rect(left, top + 181., 205., 36.),
+                        "I joined · Save locally",
+                        false,
+                    );
+                    let share = editor.shareable(&app.peers)
+                        && button(
+                            ui,
+                            rect(left + 216., top + 181., 205., 36.),
+                            "I joined · Share with peers",
+                            false,
+                        );
+                    if save || share {
+                        if let Err(e) = editor.confirm(&s, share, &app.peers) {
+                            editor.message = e.to_string();
+                        }
+                    }
+                }
+            } else {
+                text(
+                    ui,
+                    left,
+                    top + 119.,
+                    if eligible {
+                        "No recent setup recorded for this server. You can use lookups without contributing."
+                    } else {
+                        private_note
+                    },
+                    14.,
+                    WHITE,
+                );
+                text(ui,left,top+141.,"After playing, reopen Discovery to confirm your join. Sharing requires a separate click.",14.,MUTED);
+            }
+            text(ui, left, top + 163., &editor.message, 14., WHITE);
+            if button(
+                ui,
+                rect(r.right() - 135., top + 181., 117., 36.),
+                "Back",
+                false,
+            ) || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                app.review.discovery = None;
+            }
+            return;
+        }
+        if let Some(url) = app.review.editing_source.as_mut() {
+            text(
+                ui,
+                x + 20.,
+                bottom - 201.,
+                "Server manifest URL",
+                16.,
+                WHITE,
+            );
+            text(
+                ui,
+                x + 20.,
+                bottom - 175.,
+                "Saved for this server only. The launcher checks it each time you open setup.",
+                14.,
+                MUTED,
+            );
+            let field = input(
+                ui,
+                rect(x + 20., bottom - 146., w - 40., 36.),
+                url,
+                "https://server.example/mods.json",
+                "server-manifest-url",
+            );
+            if field.changed() {
+                app.review.source_error = None;
+            }
+            let save = button(
+                ui,
+                rect(x + 20., bottom - 88., 152., 38.),
+                "Save and check",
+                true,
+            );
+            let remove = button(ui, rect(x + 184., bottom - 88., 114., 38.), "Remove", false);
+            let cancel = button(
+                ui,
+                rect(r.right() - 134., bottom - 88., 114., 38.),
+                "Cancel",
+                false,
+            ) || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if save || remove {
+                match review::set_source(&s, if remove { "" } else { url.as_str() }) {
+                    Ok(()) => {
+                        app.review.target = None;
+                        app.query_requirements(&s);
+                    }
+                    Err(e) => {
+                        app.review.source_error = Some(e.to_string());
+                    }
+                }
+            } else if cancel {
+                app.review.editing_source = None;
+                app.review.source_error = None;
+            }
+            return;
+        }
+        let choice = |offset: f32, title: &str, note: &str, red: bool| {
+            let bounds = rect(x + 12., bottom - offset, w - 24., 59.);
+            let click = button(ui, bounds, "", red);
+            let c = pos2(x + 35., bounds.center().y);
+            ui.painter().line_segment(
+                [c - vec2(9., 0.), c + vec2(8., 0.)],
+                Stroke::new(3_f32, WHITE),
+            );
+            ui.painter().add(egui::Shape::line(
+                vec![c + vec2(1., -7.), c + vec2(9., 0.), c + vec2(1., 7.)],
+                Stroke::new(3_f32, WHITE),
+            ));
+            border(ui, bounds, LINE);
+            text(ui, x + 62., bounds.top() + 20., title, 16., WHITE);
+            text(
+                ui,
+                x + 62.,
+                bounds.top() + 39.,
+                note,
+                14.,
+                if red { TEXT } else { MUTED },
+            );
+            click
+        };
+        if choice(
+            204.,
+            if store.is_some() {
+                "VIEW REQUIRED DLC IN STEAM"
+            } else if blocked {
+                "RECHECK COMPATIBILITY"
+            } else if loading {
+                "CHECKING SERVER…"
+            } else if ready && s.locked && app.review.password.is_empty() {
+                "ENTER SERVER PASSWORD"
+            } else if !ready {
+                "IMPORT COMPLETE MOD LIST"
+            } else if downloading {
+                "DOWNLOADING WORKSHOP MODS…"
+            } else if matches!(status, Some(ListStatus::Suggested { .. })) && !app.review.confirm {
+                "REVIEW RECOVERED MODS"
+            } else if subscriptions == 0 && app.review.confirm {
+                "CONFIRM RECOVERED MODS AND JOIN"
+            } else if subscriptions == 0 {
+                "VERIFY MODS AND JOIN"
+            } else if app.review.confirm {
+                "CONFIRM SUBSCRIPTIONS AND JOIN"
+            } else {
+                "DOWNLOAD REQUIRED MODS"
+            },
+            if let Some((_, name)) = store {
+                name
+            } else if blocked {
+                "Resolve the compatibility issue above, then retry."
+            } else if ready && s.locked && app.review.password.is_empty() {
+                "Enter the password above. It is only used for this launch."
+            } else if loading {
+                "Checking compatibility and resolving mods. Close to cancel."
+            } else if downloading {
+                "Wait for Steam to finish, then choose setup and join."
+            } else if !ready {
+                "Choose the server owner's .preset2 or .txt list of Workshop IDs."
+            } else if matches!(status, Some(ListStatus::Suggested { .. })) && !app.review.confirm {
+                "Check the suggested list above. The next step asks for confirmation."
+            } else if subscriptions > 0 {
+                &confirm_note
+            } else {
+                "Set up the required mods and join the server."
+            },
+            true,
+        ) {
+            if let Some((id, _)) = store {
+                super::pages::steam_link(
+                    ui,
+                    app,
+                    &format!("https://store.steampowered.com/app/{id}/"),
+                );
+            } else if blocked {
+                app.review.target = None;
+                app.query_requirements(&s);
+            } else if !loading && !ready {
+                app.import_server_list();
+            } else if !loading && !downloading && (!s.locked || !app.review.password.is_empty()) {
+                app.review_action(&s, false);
+            }
+        }
+        // The alternate join route must never bypass review of inferred IDs.
+        let retry = !ready
+            || blocked
+            || (s.locked && app.review.password.is_empty())
+            || matches!(status, Some(ListStatus::Suggested { .. }));
+        if choice(
+            136.,
+            if retry {
+                "RETRY SERVER MOD LIST"
+            } else {
+                "KEEP CURRENT SELECTION AND JOIN"
+            },
+            if retry {
+                "Ask the server for its requirements again."
+            } else {
+                "Verify your selection and check that it includes every required mod."
+            },
+            false,
+        ) {
+            if loading {
+                return;
+            }
+            if retry {
+                app.review.target = None;
+                app.query_requirements(&s);
+                return;
+            }
+            let selected: std::collections::HashSet<_> = app
+                .mod_list
+                .iter()
+                .filter(|m| m.enabled)
+                .filter_map(|m| m.steam_id)
+                .collect();
+            if req.is_some_and(|r| {
+                r.items
+                    .iter()
+                    .filter_map(|m| m.id)
+                    .any(|id| !selected.contains(&id))
+            }) {
+                app.browser.mods = false;
+                app.fail("Current selection does not cover a complete server list. Use setup or import the full list.");
+            } else {
+                connect(app, s.clone());
+            }
+        }
+        if !loading
+            && button(
+                ui,
+                rect(x + 12., bottom - 46., 145., 35.),
+                "Manifest URL",
+                false,
+            )
+        {
+            if app.offline() {
+                return;
+            }
+            app.review.editing_source = Some(review::source(&s).unwrap_or_default());
+            app.review.confirm = false;
+            return;
+        }
+        if !loading
+            && button(
+                ui,
+                rect(r.right() - 263., bottom - 46., 140., 35.),
+                "Discovery",
+                false,
+            )
+        {
+            app.review.discovery = Some(review::discovery::Editor::open(&s));
+            app.review.confirm = false;
+            return;
+        }
+        if ready && source_message.is_some() {
+            if button(
+                ui,
+                rect(x + 169., bottom - 46., 152., 35.),
+                "Import mod list",
+                false,
+            ) {
+                app.import_server_list();
+                return;
+            }
+            if !retry
+                && button(
+                    ui,
+                    rect(x + 333., bottom - 46., 130., 35.),
+                    "Retry server",
+                    false,
+                )
+            {
+                app.review.target = None;
+                app.query_requirements(&s);
+                return;
+            }
+        }
+        if button(
+            ui,
+            rect(r.right() - 111., bottom - 46., 100., 35.),
+            "Close",
+            false,
+        ) || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            app.browser.mods = false;
+        }
+    });
+}
+fn filters(ui: &mut egui::Ui, b: &mut Browser, area: Rect) {
+    egui::Area::new(egui::Id::new("filter-popup"))
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ui.ctx(), |ui| {
+            let (r, _) = ui.allocate_exact_size(area.size(), Sense::click());
+            panel(ui, r, BLACK);
+            let x = r.center().x - 100.;
+            for (i, label) in [
+                "Server Name",
+                "IP Address",
+                "Map Name",
+                "Max Ping",
+                "Players",
+                "Game Time",
+                "3rd Person View",
+                "Mods",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = r.top() + 30. + 31.5 * i as f32;
+                ui.painter().display_text(
+                    pos2(x - 9., y),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    FontId::proportional(14.),
+                    WHITE,
+                );
+                let field = rect(x, y - 14., 198., 28.);
+                if i < 4 {
+                    let resp = input(ui, field, &mut b.criteria[i], "", i);
+                    if i == 0 && b.focus_filter {
+                        resp.request_focus();
+                        b.focus_filter = false;
+                    }
+                } else if i < 6 {
+                    let choices = if i == 4 {
+                        ["(Any)", "Empty", "Occupied"]
+                    } else {
+                        ["(Any)", "Day", "Night"]
+                    };
+                    super::pages::combo(ui, field, label, &choices, &mut b.choices[i - 4]);
+                } else {
+                    for (j, choice) in ["Any", "Enabled", "Disabled"].iter().enumerate() {
+                        let item = rect(x + j as f32 * 66., y - 14., 66., 28.);
+                        let on = b.choices[i - 4] == j;
+                        panel(ui, item, if on { TEXT } else { BLACK });
+                        border(ui, item, LINE);
+                        ui.painter().display_text(
+                            item.center(),
+                            Align2::CENTER_CENTER,
+                            choice,
+                            FontId::proportional(14.),
+                            if on { BLACK } else { WHITE },
+                        );
+                        if hit(ui, item, (i, j)).clicked() {
+                            b.choices[i - 4] = j;
+                        }
+                    }
+                }
+            }
+            for (i, label) in [
+                "No password required",
+                "Hide full servers",
+                "Hide empty servers",
+            ]
+            .iter()
+            .enumerate()
+            {
+                check(
+                    ui,
+                    x + 214.,
+                    r.top() + 30. + 31.5 * i as f32,
+                    label,
+                    &mut b.flags[i],
+                    label,
+                );
+            }
+        });
+}
+pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
+    let bounds = ui.max_rect();
+    let right = bounds.right();
+    let bottom = bounds.bottom();
+    let bar = toolbar(ui);
+    search(
+        ui,
+        rect(238., 123., right - 505., 35.),
+        &mut app.search,
+        "Search servers (Ctrl+F)",
+    );
+    let toggle = rect(right - 267., 123., 60., 34.);
+    if button(ui, toggle, "Filters", true) {
+        app.browser.filter = !app.browser.filter;
+        app.browser.focus_filter = app.browser.filter;
+        app.browser.sort = false;
+    }
+    let refresh = rect(right - 37., 123., 34., 34.);
+    icon(
+        ui,
+        "refresh",
+        crate::gui::art::get("refresh.png"),
+        refresh.shrink(7.),
+        WHITE,
+    );
+    if hit(ui, refresh, "refresh").clicked() {
+        if app.tab.public() {
+            app.warm_lists(true);
+        } else {
+            app.tab.refresh(app);
+        }
+    }
+    let visible = app.browser.visible(&app.servers, &app.search);
+    text(ui, right - 200., 140., "Servers:", 14., MUTED);
+    text(
+        ui,
+        right - 136.,
+        140.,
+        format!("{} / {}", visible.len(), app.servers.len()),
+        14.,
+        WHITE,
+    );
+    let (header, _) = ui.allocate_exact_size(vec2(bar.width(), 32.), Sense::hover());
+    shade(ui, rect(236., 161., header.width(), 30.), 128);
+    for (index, (x, label)) in [
+        (396., "Name"),
+        (right - 470., "Map Name"),
+        (right - 371., "Time"),
+        (right - 288., "Players"),
+        (right - 210., "Ping"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = ui.painter().display_text(
+            pos2(*x, 175.),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.),
+            WHITE,
+        );
+        if hit(ui, r, ("order", index)).clicked() {
+            let key = [2, 3, 4, 5, 1][index];
+            app.browser.reverse = app.browser.order == key && !app.browser.reverse;
+            app.browser.order = key;
+        }
+    }
+    let sort = rect(right - 64., 161., 64., 30.);
+    text(ui, right - 54., 175., "Sort", 14., WHITE);
+    icon(
+        ui,
+        "sort",
+        crate::gui::art::get("sort.png"),
+        rect(right - 22., 168., 16., 16.),
+        MUTED,
+    );
+    if hit(ui, sort, "sort").clicked() {
+        app.browser.sort = !app.browser.sort;
+        app.browser.filter = false;
+    }
+    let mut join = None;
+    let mut fav_changed = false;
+    egui::ScrollArea::vertical()
+        .id_source(app.tab)
+        .auto_shrink([false, false])
+        .max_height((bottom - 248.).max(36.))
+        .show(ui, |ui| {
+            if visible.is_empty() {
+                let label = match app.tab {
+                    list if list.public() && app.steam.fetching && app.servers.is_empty() => {
+                        "Requesting server names from Steam…"
+                    }
+                    ServerList::Friends => {
+                        "Here are the servers your Steam friends are playing on at the moment."
+                    }
+                    ServerList::Community if app.servers.is_empty() => {
+                        "No cached community listings available."
+                    }
+                    _ => "No matching servers",
+                };
+                ui.painter().display_text(
+                    pos2(bounds.center().x, 215.),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(14.),
+                    TEXT,
+                );
+            }
+            // Skip whole offscreen ranges, accounting for the one expanded row.
+            let start = ui.cursor().top();
+            let expanded = app
+                .selected
+                .and_then(|idx| visible.iter().position(|&i| i == idx));
+            let top = |i: usize| {
+                start
+                    + i as f32 * ROW_H
+                    + if expanded.is_some_and(|j| i > j) {
+                        255.
+                    } else {
+                        0.
+                    }
+            };
+            let clip = ui.clip_rect();
+            let mut first = 0;
+            let mut last = visible.len();
+            while first < last {
+                let mid = (first + last) / 2;
+                if top(mid + 1) < clip.top() {
+                    first = mid + 1
+                } else {
+                    last = mid
+                }
+            }
+            if first > 0 {
+                ui.add_space(top(first) - start);
+            }
+            for (index, &i) in visible.iter().enumerate().skip(first) {
+                if top(index) > clip.bottom() {
+                    ui.add_space(top(visible.len()) - top(index));
+                    break;
+                }
+                let s = &mut app.servers[i];
+                let (toggled, connect) = row(ui, s, i, &mut app.selected, &mut app.browser.mods);
+                if toggled {
+                    fav_changed = true;
+                    app.browser
+                        .favorites
+                        .retain(|f| f.ip != s.ip || f.port != s.port);
+                    if s.fav {
+                        app.browser.favorites.push(s.clone());
+                    }
+                }
+                if connect {
+                    join = Some(i);
+                }
+            }
+        });
+    if fav_changed {
+        app.save_session();
+        if app.tab == ServerList::Favorites {
+            app.selected = None;
+            app.servers.retain(|s| s.fav);
+        }
+    }
+    if let Some(i) = join.filter(|_| !app.browser.mods && !app.direct_open && !fav_changed) {
+        if let Some(server) = app.servers.get(i).cloned() {
+            app.selected = Some(i);
+            app.begin_join(server);
+        }
+    }
+    shade(ui, rect(236., bottom - 56., bounds.width(), 56.), 111);
+    let progress;
+    let note = if !app.steam.notice.is_empty() {
+        &app.steam.notice
+    } else if app.steam.fetching && app.tab.public() && !app.steam.live && !app.servers.is_empty() {
+        "Showing cached results while Steam refreshes…"
+    } else if app.steam.fetching && app.tab == ServerList::Official && !app.steam.live {
+        "Checking official server signatures…"
+    } else if app.tab.public() && app.steam.fetching && app.steam.live {
+        let n = app
+            .steam
+            .catalogs
+            .get(&app.tab)
+            .map_or(0, |book| book.received);
+        progress = format!(
+            "Refreshing · {n} updated, {} cached",
+            app.servers.len().saturating_sub(n)
+        );
+        &progress
+    } else if app.steam.fetching {
+        "Refreshing servers…"
+    } else if app.steam.live {
+        ""
+    } else {
+        match app.tab {
+            list if list.public() && !app.servers.is_empty() => "Last named results from Steam",
+            ServerList::Lan => "Saved private addresses only",
+            ServerList::Friends if app.servers.is_empty() => "Steam friend discovery unavailable",
+            ServerList::Recent => "Recent launches and Steam history",
+            _ => "",
+        }
+    };
+    text(ui, 247., bottom - 28., note, 14., MUTED);
+    if button(
+        ui,
+        rect(right - 164., bottom - 46., 154., 35.),
+        "DIRECT CONNECT",
+        true,
+    ) {
+        app.direct_open = true;
+        app.browser.invalid_address = false;
+        app.browser.focus_ip = true;
+    }
+    if app.browser.filter {
+        let area = rect(236., 158., right - 443., 289.);
+        filters(ui, &mut app.browser, area);
+        if dismissed(ui, area.union(toggle)) {
+            app.browser.filter = false;
+        }
+    }
+    if app.browser.sort {
+        let area = rect(right - 158., 192., 152., 374.);
+        if let Some(i) = choice_menu(
+            ui,
+            &[app.browser.order, if app.browser.reverse { 9 } else { 8 }],
+            "sort-popup",
+            area,
+            &[
+                "Default (none)",
+                "Ping",
+                "Server Name",
+                "Map Name",
+                "Game Time",
+                "Players",
+                "Relative Fullness",
+                "Slots",
+                "Ascending",
+                "Descending",
+            ],
+        ) {
+            if i < 8 {
+                app.browser.order = i;
+            } else {
+                app.browser.reverse = i == 9;
+            }
+            app.browser.sort = false;
+        }
+        if dismissed(ui, area.union(sort)) {
+            app.browser.sort = false;
+        }
+    }
+    if app.direct_open {
+        direct(ui.ctx(), app);
+    }
+    if app.browser.mods {
+        server_mods(ui.ctx(), app);
+    }
+    if !app.browser.mods {
+        app.review.automatic = false;
+        app.review.row = None;
+        app.review.target = None;
+        app.review.password.clear();
+        app.review.confirm = false;
+    }
+}
+
+/// Lazy detail fetch for the first 24 unresolved rows, vanilla-style.
+pub fn kick_detail_fetch(app: &LauncherApp) {
+    let targets: Vec<(String, u32, Option<u16>)> = app
+        .servers
+        .iter()
+        .filter(|s| s.name.is_none() || !s.query.is_empty())
+        .take(24)
+        .map(|s| {
+            (
+                s.ip.clone(),
+                s.port,
+                s.query.rsplit_once(':').and_then(|(_, p)| p.parse().ok()),
+            )
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let tx = app.tx.clone();
+    let ctx = app.ui_context.clone();
+    std::thread::spawn(move || {
+        for (ip, port, query) in targets {
+            let Ok(game) = u16::try_from(port) else {
+                continue;
+            };
+            let result = if let Some(query) = query {
+                a2s_once(&ip, query)
+            } else {
+                game.checked_add(1)
+                    .and_then(|p| a2s_once(&ip, p))
+                    .or_else(|| a2s_once(&ip, game))
+            };
+            if let Some((name, map, players, max, ping)) = result {
+                let _ = tx.send(crate::gui::GuiEvent::ServerDetail(
+                    ip, port, name, map, players, max, ping,
+                ));
+                ctx.request_repaint();
+            }
+        }
+    });
+}
