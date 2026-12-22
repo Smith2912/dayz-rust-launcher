@@ -4,183 +4,82 @@
 
 # DayZ Rust Launcher
 
-Find a server, check its required mods and start DayZ with the right load order. This independent Windows launcher uses Steam for server listings and Workshop downloads. It runs alongside the official launcher and leaves your active preset intact when you join a server.
+I rebuilt the DayZ launcher for Windows to make it easier to switch between modded servers. Pick a server and click **Join**. The launcher works out which mods you need, gets them through Steam and starts DayZ with them in the right order. Your usual mod list stays intact.
 
-**[Download for Windows x64](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip)** · [Screenshots](#screenshots) · [Release notes](https://github.com/Smith2912/dayz-rust-launcher/releases/latest) · [SHA-256 checksums](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/SHA256SUMS.txt) · [Report a bug](https://github.com/Smith2912/dayz-rust-launcher/issues/new)
+**[Download for Windows](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip)** · [How to play](#how-to-play) · [Vanilla comparison](#vanilla-vs-dayz-rust-launcher) · [Benchmarks](#benchmarks) · [Screenshots](#screenshots) · [Release notes](https://github.com/Smith2912/dayz-rust-launcher/releases/latest)
 
-[Code of conduct](CODE_OF_CONDUCT.md) · [Contributing](CONTRIBUTING.md) · [Apache License 2.0](LICENSE-APACHE) · [MIT license](LICENSE-MIT) · [Security](SECURITY.md)
+## New features and improvements
+
+- **Start browsing sooner.** Official and Community servers refresh together. You can search the last list while fresh player counts and ping come in.
+- **Spend less time checking mods.** The launcher checks Steam for updates every time you play. It remembers which files passed last time, so it can skip rereading unchanged files.
+- **Bring a long mod list.** Save Workshop links in a text file and choose **Mods → Preset → Import**. The launcher keeps the order, skips duplicates and has no fixed mod count. DayZ and individual servers can still have limits.
+- **Get help with missing mods.** If a server sends only part of its list, the launcher can look for a match in a setup you used before. You can review suggested mods or import a list from the server owner.
+- **Choose what Steam downloads.** The launcher asks before subscribing to new mods by default. You can turn on automatic subscriptions under **Options → One-click join**. This applies to every server and can start large downloads.
+
+## How to play
+
+You need 64-bit Windows, Steam and a copy of DayZ. You can keep the official launcher installed.
+
+1. Sign in to Steam and make sure DayZ is installed and up to date.
+2. [Download DayZLauncher-Rust.zip](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip). Right-click it, choose **Extract All** and keep the files together in their own folder.
+3. Open **dayz-launcher-rs.exe**. Go to **Servers** and search for a server by name or address.
+4. Click **Join** or double-click the server. Enter the server password or approve missing mods if asked. The launcher waits for Steam to finish before starting DayZ.
+
+Windows may show an “Unknown publisher” warning because I haven’t digitally signed the app. [How to check your download](docs/technical-guide.md#check-the-windows-download)
+
+Want to play without mods? Click the arrow beside **Play** and choose **Play without mods**.
 
 ## Screenshots
 
 [![Official server browser showing maps, in-game time, player counts and ping](docs/screenshots/official.png)](docs/screenshots/official.png)
 
-| Server filters | Workshop mods | Launch parameters | DLC |
+| Server filters | Workshop mods | Game settings | DLC |
 | :---: | :---: | :---: | :---: |
-| [![Filter by map, ping, player count and mods](docs/screenshots/filters.png)](docs/screenshots/filters.png) | [![Expanded mod showing its Workshop source, size and signature status](docs/screenshots/mod-detail.png)](docs/screenshots/mod-detail.png) | [![Basic, advanced and client launch settings](docs/screenshots/parameters-all.png)](docs/screenshots/parameters-all.png) | [![Browse Livonia, Frostline and Badlands](docs/screenshots/dlc.png)](docs/screenshots/dlc.png) |
+| [![Filter by map, ping, player count and mods](docs/screenshots/filters.png)](docs/screenshots/filters.png) | [![Workshop mod details and installation status](docs/screenshots/mod-detail.png)](docs/screenshots/mod-detail.png) | [![DayZ launch settings](docs/screenshots/parameters-all.png)](docs/screenshots/parameters-all.png) | [![Browse Livonia, Frostline and Badlands](docs/screenshots/dlc.png)](docs/screenshots/dlc.png) |
 
-Select any screenshot to open the full 1248 × 841 image.
+Click any screenshot to see it full size.
 
-## Get started
+## Vanilla vs. DayZ Rust Launcher
 
-1. Install DayZ through Steam on 64-bit Windows. Start Steam and sign in with the account that owns the game. Keep the game and BattlEye up to date.
-2. Download **DayZLauncher-Rust.zip** above. Select **Extract All** and choose a separate folder. Keep `dayz-launcher-rs.exe` and `steam_api64.dll` together. You do not need Rust or administrator access to install the launcher.
-3. Run **dayz-launcher-rs.exe**. Open **Servers**, choose **Official** or **Community**, then search by name or address.
-4. Click **Join**. Review any password, mod list or subscription prompts. Steam handles the downloads. DayZ starts after the checks pass.
+| What you want to do | Official DayZ launcher (vanilla) | DayZ Rust Launcher |
+|---|---|---|
+| Join a modded server | Choose whether to set up the server’s mods or keep your current selection. | Click **Join**. If everything checks out, DayZ starts with that server’s mods. Your saved selection stays intact. |
+| Use a list a friend sent you | Import the file your friend exported from the official launcher (`.html`). | Import a saved DayZ mod list (`.preset2`) or a text file of Workshop links. |
+| Deal with a server that can’t send its whole mod list | The launcher warns that required mods may be missing. | Review the mods the server did send, check a previous setup or import the owner’s list. |
 
-The release is unsigned. To check your download, run the following in the download folder and compare the result with the published checksum for the same ZIP.
+**What happened on a real server?** On one heavily modded server, the vanilla launcher showed the warning and an empty list. In a separate test on the same server, my launcher found all **79 mods** the server listed. All 79 were already installed. DayZ loaded them in order and connected successfully.
 
-```powershell
-Get-FileHash .\DayZLauncher-Rust.zip -Algorithm SHA256
-```
+The warning can appear even when every mod is listed. If a server leaves a mod out entirely, the launcher needs another source, such as a list from the server owner, to identify it.
 
-## What happens when you join?
+## Benchmarks
 
-| Server reply | Launcher behavior |
-|---|---|
-| Complete, compatible list | Prepares the temporary load order and verifies the files before launch. |
-| Missing Workshop subscriptions | Shows a confirmation by default. You can opt into automatic subscriptions. |
-| Password required | Prompts for the password for this launch. |
-| Overflow flag | Checks the declared records and available recovery sources. A review may still be required even when all listed IDs are present. |
-| Truncated list or missing IDs | Looks for matching evidence. Stops automatic setup if it cannot resolve the list. |
-| Wrong game build, missing DLC or unavailable Workshop item | Explains the blocker so you can address it before starting DayZ. |
+You can start browsing as soon as servers appear. I tested both tabs together on one Windows PC without using saved results.
 
-**Overflow has limits.** A server may omit mods before reporting its count. No launcher can infer those IDs from the count alone. This launcher checks local history and supports optional [peer discovery](#optional-peer-discovery) and [owner manifests](#optional-owner-hosted-lists). Neither requires a central discovery service. Peer networking is off by default.
+| What I tested | Time |
+|---|---:|
+| First 100 Community servers | **1.37 seconds** |
+| First 100 Official servers | **2.09 seconds** |
+| Full refresh of 287 Official servers | **8.03 seconds** |
+| Full refresh of 9,702 Community servers | **26.82 seconds** |
+| First full check of 80 installed mods (31 GB) | **15.72 seconds** |
+| Checking those same 80 mods again with no changes | **0.25 seconds** |
 
-**For server owners** — Most servers need no changes. The optional [server tools ZIP](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-ServerTools.zip) contains a PowerShell script and instructions for publishing an ordered mod list.
+**What improved?** An early version of my launcher took just over two minutes to refresh about 9,700 Community servers. The latest test took about 27 seconds for a similar number.
 
-## Using the launcher
+I only timed the Rust launcher. The repeat check shows the middle result of five runs. Downloads and game loading take extra time. Your PC and connection will affect these numbers. [See how I tested](docs/technical-guide.md#benchmark-details).
 
-- **Play** uses the loaded mod order. Open the arrow beside Play for **Play without mods**. The BattlEye page controls anti-cheat for client launches. The launcher waits for the BattlEye process to finish before enabling Play again.
-- **Servers** loads names from Steam. Official results also require server signature verification. Opening Servers starts both public lists together. The launcher asks Steam for the current directory, updates named rows from individual live Steam replies and retries unresponsive entries once. The two tabs share a bounded pool of requests. Both tabs show the last named results during refresh when available. Closing during refresh preserves the previous snapshot while any of its rows are still waiting for a live update. Refresh runs again on demand or when returning to results older than two minutes. Addresses are searchable and appear in server details. If a server name is clipped, hover over the row. Click **Join** or double-click a server for automatic setup. Use **More details** on an expanded row to inspect the setup without launching.
-- **Workshop** checks live Steam versions in batches on each launch. Missing, updating or unconfirmed items go through Steam's download queue. The launcher waits for each requested download, checks the installed manifests and verifies install state again before starting DayZ. Use **Cancel** to stop the launch. Steam may finish requests already sent. Repair requests another download. Steam manages subscriptions and storage.
-- **Mods** supports local folders, watched directories, load order via the left drag grip, and preset import and export. F5 rescans the mod folders. Saved and renamed presets use the existing DayZ Launcher preset directory. Explicitly deleting a preset removes that shared file.
-- **Parameters** accepts Windows quoting. Passwords and the free-form command line are excluded from the saved launcher session. Command-line arguments can still be visible to the game and Windows.
-- **Ctrl+Shift+L** opens the launcher log. F12 also opens it and may trigger Steam's screenshot shortcut. Start with **-safemode** to ignore saved selections and preferences for one run.
+## Common questions
 
-Launcher preferences, session, news and named server caches live under **%LOCALAPPDATA%\dayz-launcher-rs**. Server snapshots expire after seven days. Cached occupancy and ping describe the earlier refresh. The Rust launcher reads vanilla launcher caches when available.
+**Will joining a server change my saved mods?** Joining a server uses a temporary list. Both launchers share your saved lists (called presets), so deleting one here also removes it from the official launcher.
 
-## One-click join
+**What if a mod won’t download?** Check Steam’s Downloads page and your free space. If a Workshop file fails its check, the launcher asks Steam to repair it once. If Steam can’t find a required mod, ask the server owner for an updated list.
 
-**Join**, double-click and **Direct Connect** use the same checks. Enter an IPv4 address and game port for Direct Connect. For a server with an unpublished or unusual query port, enter both ports in the address box, for example `192.0.2.1:2302/27016`. The launcher looks up known ports first and falls back to the game port plus one.
+**Do I need DZSA or a separate account?** No. The launcher checks the server directly and uses Steam for Workshop downloads. Sharing mod lists with other players is off by default. If you turn it on, other players may see your IP address. [How sharing works](docs/technical-guide.md#optional-peer-discovery)
 
-The launcher asks the live server for its identity and requirements, checks the game build, BattlEye setting and required map DLC, then prepares the server's mod order for that launch. It keeps your selected preset unchanged. Close the requirements window or press Escape to cancel the lookup. Use **Cancel** during verification.
+**Do server owners need to install anything?** No. If players keep getting an incomplete list, owners can [share a complete mod list](SERVER-MANIFEST.md) using the optional [server tools](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-ServerTools.zip).
 
-New Steam subscriptions require confirmation by default. To authorize them across servers, enable **Options → One-click join → Automatically subscribe to missing Steam Workshop mods**. This can start large downloads. Safe mode disables that permission. A locked server still needs its password. An incomplete reply, unavailable item or version mismatch stops automatic launch. Overflow or inferred orders need review unless they exactly match a recent join you confirmed for this server. An unexpectedly cut reply with a complete readable mod section can be reviewed manually.
+## Help and project links
 
-After a Workshop file fails verification, the launcher asks Steam to refresh the affected items once, then rechecks the setup. If verification still fails, it stops without starting DayZ. Local mod files are never replaced.
+[Report a problem](https://github.com/Smith2912/dayz-rust-launcher/issues/new) · [Check your download](docs/technical-guide.md#check-the-windows-download) · [Detailed guide](docs/technical-guide.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
 
-## Large mod lists
-
-On **Mods → Preset → Import**, select a DayZ preset or a UTF-8 text file. Use Workshop numbers, steam-prefixed IDs or Steam shared-file links separated by spaces, line breaks, commas or semicolons. For example, the following lines select two Workshop items in order.
-
-```text
-1559212036
-steam:1565871491
-```
-
-Duplicates keep their first position. Missing items stay in the selected list. Server setup follows the subscription preference above.
-
-### Server requirements
-
-Setup requests Workshop IDs directly from the DayZ server. A cut in the signatures or description does not discard complete mod records. If the server sets its overflow flag, the launcher still warns that it may have omitted requirements before declaring the count.
-
-When a record has a name but no ID, setup checks numeric folders such as `@1646187754` against current DayZ Workshop metadata. For a named gap without a saved match, the launcher looks for two listed mods with the same publisher and a shared name prefix of at least six letters or digits. It checks that publisher’s DayZ catalog for one exact title and checks the ID again through Steam. This lookup stays within Steam and does not use DZSA. Local and peer suggestions for named gaps also need a matching Steam title. The launcher shows recovered IDs for review before subscriptions or setup. Unresolved records block automatic setup. If Steam cannot verify even a server-supplied ID, the recovered list stays visible and the launcher identifies the first unavailable item. Setup checks all selected Workshop IDs before starting any new subscriptions.
-
-After Steam and local file verification pass for a reviewed setup, the launcher records the server's ordered Workshop IDs in **%LOCALAPPDATA%\dayz-launcher-rs\server-mods-v1**. For a cut inside the mod list it can restore a missing suffix from the last seven days. The server address, both ports, name, map, version, declared count and every received ID in order must match. A replay never renews the saved timestamp. Setup checks the restored mods through Steam again. History records local verification. It cannot establish that a player logged in. A matching prefix cannot prove the unseen suffix is unchanged.
-
-On a timeout, a previous list is visible for reference only. **Retry server** repeats the query. **Import complete mod list** accepts a trusted owner's Workshop ID list or preset. Direct Connect also checks the selected server before launching.
-
-### Local recovery
-
-No game server changes are required. The launcher checks a matching player-confirmed join, verified setup history, recent paired DayZ client logs and server-specific presets before asking peers. A suggestion must preserve the position of every known ID, including those after a missing ID. An incomplete reply also needs the declared total. When the server reports overflow after sending all listed records, confirmed joins, gameplay logs and peer reports may suggest additional IDs. Review the suggested order before confirming setup. Workshop verification still runs for every item.
-
-After playing, expand that server and open **More details → Discovery** and choose **I joined · Save locally** if you reached gameplay. This records the last matching reviewed Workshop setup for seven days from launch. Starting the game alone does not count. A changed order or additional local mods cannot create this record.
-
-The reader checks up to 32 recent client RPT files with matching gameplay synchronization logs under **%LOCALAPPDATA%\DayZ**. Only supported numeric Workshop folder formats are accepted. Many sessions lack these signals. It also checks recent **.preset2** files in the vanilla preset directory named exactly after the server or its IP and game port, for example **192.0.2.1_2302.preset2**. Presets alone cannot extend the declared count. Stale, ambiguous or incompatible evidence is skipped. The launcher keeps raw logs and presets on this PC.
-
-### Optional peer discovery
-
-Open **Servers → Join → Discovery**. No launcher website, account, hosted database or game server changes are required. A previous discovery URL never opts you in. The chosen mode applies across public servers and is saved on this computer. Safe mode and screenshot captures do not start the peer network.
-
-- **Off** is the default. Direct server queries and local recovery still work. Switching to Off stops peer lookups, announcements and sharing.
-- **Local network** asks nearby launchers over IPv4 multicast. It needs no Internet directory. The multicast group is 239.255.78.91 on UDP 39687 with a one-hop limit.
-- **Internet + local network** also starts a Mainline BitTorrent DHT node using public bootstrap peers. The DHT exchanges peer addresses for a server fingerprint. The launcher fetches signed lists directly over TCP 39687. It does not fetch torrents or put mod lists into the DHT. DHT participation uses a separate UDP socket and can respond to routing requests.
-
-Only incomplete or overflow replies with usable live IDs can use peer suggestions. The launcher skips password-protected servers, non-public game addresses and servers lacking identity data. Owner lists remain optional. If the server is unreachable, or nobody has a matching list, existing retry and import options remain available.
-
-#### Share one successful setup
-
-1. Reach gameplay with that server's reviewed Workshop list and exit DayZ.
-2. Reopen **Join → Discovery**. Select the desired peer mode if necessary. This refreshes server requirements.
-3. Use **I joined · Share with peers** to share the last matching setup. **I joined · Save locally** keeps it private. Enabling a mode alone never shares a list.
-4. Leave the launcher open to answer requests. Changing mode, turning discovery off, closing the launcher or reaching 24 hours from launch ends sharing. Restarting preserves the selected mode and requires a new sharing decision. Previously distributed reports and DHT address announcements can outlast the session.
-
-The network can see your IP address and a fingerprint derived from the server endpoint, name, map and version. It may be possible to identify a public server from its fingerprint. A shared report contains this fingerprint, launch time, ordered IDs and a server-specific signing identity. Peer transfers are signed and readable in transit. They exclude account IDs, player names, passwords, local paths and raw logs. No firewall rules or port forwarding settings are changed. A firewall, blocked multicast, NAT or a lack of reachable publishers can prevent recovery. There is no relay.
-
-#### What the launcher accepts
-
-Two distinct signing keys must agree on the whole order. A valid conflicting report in the lookup prevents a suggestion. An agreed pair is cached separately for each network mode under **%LOCALAPPDATA%\dayz-launcher-rs\peer-cache-v1**. Both signatures and the original 24-hour lifetime are checked again on reuse. Keep **peer-secret-v1.json** private. Peer frames are capped at 2 MiB each and up to eight peer addresses are contacted per lookup.
-
-Signatures identify keys. A person can create multiple keys. A match is a suggestion that must agree with the server's received IDs and applicable count. Check the proposed mods before confirmation. Steam subscription, download and file checks still apply.
-
-### Optional owner-hosted lists
-
-In server setup, click **Manifest URL**, enter the trusted owner's direct HTTPS JSON link, and select **Save and check**. The URL is saved locally for that server. A configured manifest is requested alongside the live query each time setup opens. Select **Manifest URL → Remove** to return to direct checks and history. A pinned manifest takes priority over recovery. Peer discovery has a separate, optional setting.
-
-The file must match the server and the order of the observed IDs. An expired, unreachable or conflicting configured manifest blocks automatic setup. A fully received ordinary list must agree exactly. An overflow response can be extended. Use a trusted link because the host controls the additional IDs. The launcher rejects credentials, query strings, fragments and redirects, and limits downloads to 16 MiB. Server owners can generate the file with [Publish-DayZMods.ps1](Publish-DayZMods.ps1). See the [manifest guide](SERVER-MANIFEST.md) for the format and validation rules.
-
-## File verification and repair
-
-Play, server joins and headless launches all wait for mod checks. Workshop verification uses on-disk Steam metadata, file sizes and content hashes. Missing metadata, unexpected addon PBOs, outdated files or download errors block launch. Check Steam downloads and the launcher log before retrying. Local mods need readable addon PBOs with valid embedded checksums. These checks do not establish publisher identity or guarantee a server accepts the signing key.
-
-The first check reads all Workshop files. For repeat launches the launcher opens each file again and checks its size, installed manifest, expected digest, Windows volume and file identity, file change record (USN) and timestamps. Only an unchanged match can reuse a previous successful hash from `%LOCALAPPDATA%\dayz-launcher-rs\verified-v1`. New or changed files, missing records and unsupported filesystems trigger full content checks. Incremental checks cannot detect silent storage damage that leaves the recorded revision unchanged. Set `DAYZ_LAUNCHER_FULL_VERIFY=1` before starting the launcher to ask Steam to process every item and re-read all bytes. Local PBO checks always read the contents.
-
-There is no fixed mod count in the launcher. Long mod arguments go into a plain text parameter file under **%LOCALAPPDATA%\dayz-launcher-rs\launch**. The generated file contains only the mod list. Other options still need to fit the Windows command line. External plain text parameter files support one option per line, without nested parameter files or preprocessor directives. Play without mods skips external parameter files. DayZ and individual servers can have their own limits.
-
-## Build from source
-
-Install [Rust](https://rustup.rs/) with the stable `x86_64-pc-windows-msvc` toolchain, Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK including the resource compiler. You can compile and run the default tests without a game installation. Running the launcher requires DayZ.
-
-```powershell
-git clone https://github.com/Smith2912/dayz-rust-launcher.git
-cd dayz-rust-launcher
-```
-
-From the project root run
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Release
-cargo test --locked --bin dayz-launcher-rs
-```
-
-The build script places the matching Steamworks runtime beside the executable in **target\release**. Omit **-Release** for debug. The opt-in integration tests use the network. Run them individually. The live_public_refresh test starts both public lists without reading or writing the local cache. It counts unique named replies, including only signature-verified Official results. The live_steam_lists test also covers the other Steam lists.
-
-```powershell
-cargo test --locked --bin dayz-launcher-rs live_news -- --ignored --nocapture
-cargo test --release --locked --bin dayz-launcher-rs live_public_refresh -- --ignored --nocapture
-cargo test --locked --bin dayz-launcher-rs live_steam_lists -- --ignored --nocapture
-```
-
-To check the whole installed library, run `cargo test --release --locked --bin dayz-launcher-rs entire_installed_library -- --ignored --nocapture`. To exercise Steam downloads for already installed subscriptions and stop before starting the game, run `cargo test --release --locked --bin dayz-launcher-rs subscribed_mod_gate -- --ignored --nocapture`. These tests do not join servers or change subscriptions.
-
-### Packaging and tests
-
-Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1` to create the Windows and server tools archives under `dist\`. The Windows package includes the Steamworks redistributable selected by Cargo. The EXE, window and tray icons are built from `assets/icon.png`. At runtime the launcher reads theme images from DayZ's installed launcher resources. The screenshots show the installed theme. The source and Windows package contain no standalone retail artwork.
-
-To check the installed theme without starting the game, run `cargo test --locked --release --bin dayz-launcher-rs installed_theme -- --ignored`. Live server tests use Steam and can vary with network conditions. Keep private addresses and account information out of shared logs.
-
-## Troubleshooting
-
-| Symptom | What to check |
-|---|---|
-| Steam DLL missing | Extract the entire Windows ZIP again. Keep the included DLL beside the EXE. |
-| Game not found or missing images | Start DayZ once through Steam, then verify the installation. The launcher checks the Windows registry and standard Steam library paths. |
-| Stale server name, player count or ping | Refresh the list. Cached rows remain visible while live results arrive. |
-| Large mod setup stops | Check Steam Downloads, free disk space, the first unavailable item and the launcher log. Cancel leaves existing Steam requests in progress. |
-| Graphics or startup problem | Try `.\dayz-launcher-rs.exe -safemode` or `.\dayz-launcher-rs.exe -nohwa` from PowerShell. |
-
-For a bug report, include the version, steps, expected result and relevant redacted lines from **Ctrl+Shift+L**. Use [private reporting](SECURITY.md) for vulnerabilities.
-
-## License
-
-The original launcher code is available under either the [MIT license](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your choice. Third-party dependencies, Steamworks, DayZ, BattlEye, and Workshop content retain their respective licenses and ownership. This is an independent community project with no affiliation with Bohemia Interactive, Valve or BattlEye.
+This is an independent community project. Bohemia Interactive, Valve and BattlEye are not affiliated with it. The launcher’s original code is available under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE). Game content, Workshop mods and other included software keep their own licenses.
