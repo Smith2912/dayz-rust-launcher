@@ -10,6 +10,12 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
+- **See where your Steam friends are playing.** Friends currently on a DayZ server appear as badges right on server rows and in the **Friends** tab so you can spot them and click **Join**. Nothing about your friends is saved to disk.
+- **Smarter, faster server search.** Type quick filters right into the search box—like `map:sakhal ping:<80 1pp modded unlocked nonfull friend`—or short abbreviations like `skhl` or `wwpve` across nearly 10,000 servers with zero lag.
+- **Personal server notes and player-count history.** Expand any server to write private notes (wipe day, rules, base grid) and view a local player-count chart that builds automatically as you refresh.
+- **Post-crash and kick helper.** If DayZ crashes or BattlEye blocks a file, the launcher reads your latest local DayZ log and explains what happened in plain English—with a one-click **Verify & Repair Mod** button when a Workshop mod is involved. You can also click **Analyze Last Crash / Kick** anytime on the **BattlEye** page.
+- **Watch full servers for an open slot (opt-in).** Expand a server and click **Watch for open slot** to check it every few seconds and play a chime/flash the taskbar as soon as a slot opens—with an optional **Auto-Join when open** toggle (off by default).
+- **Direct `dayz://` join links (opt-in).** Turn on **Register `dayz://` join links** under **Options → Desktop Integration** (no admin prompt required) so clicking a `dayz://connect/IP:PORT` link opens straight into the launcher's safe Join Review.
 - **Much faster live server browsing.** Official and Community servers load together and fill in almost immediately, with a tunable **Server refresh speed** option under **Options → Performance & Network**. You can also search and sort your saved list while fresh player counts and ping come in.
 - **Instant search and sorting across ~10,000 servers.** Typing in the search bar or sorting by ping, map, or players feels instant with zero stutter.
 - **Even faster mod checks on Join.** The launcher checks Steam for updates every time you play, remembers unchanged files in a compact single cache, and can start checking a server's mods in the background while you look at its details—so clicking **Join** gets you into DayZ fast.
@@ -48,6 +54,8 @@ Click any screenshot to see it full size.
 | Join a modded server | Choose whether to set up the server’s mods or keep your current selection. | Click **Join**. If everything checks out, DayZ starts with that server’s mods. Your saved selection stays intact. |
 | Use a list a friend sent you | Import the file your friend exported from the official launcher (`.html`). | Import a saved DayZ mod list (`.preset2`) or a text file of Workshop links. |
 | Deal with a server that can’t send its whole mod list | The launcher warns that required mods may be missing. | Review the mods the server did send, check a previous setup or import the owner’s list. |
+| Finding servers & friends | Basic text search and dropdown filters. | Type quick tags (`map:sakhal ping:<80 1pp friend`) or abbreviations (`skhl`, `wwpve`), see live friend badges right on rows, keep private notes and view local player-count charts. |
+| Full servers & crashes | Refresh manually and read raw crash logs yourself. | Opt-in open-slot watcher with chime/taskbar alert (and optional auto-join), plus a plain-English crash/kick helper with one-click mod repair. |
 
 **What happened on a real server?** On one heavily modded server, the vanilla launcher showed the warning and an empty list. In a separate test on the same server, my launcher found all **79 mods** the server listed. All 79 were already installed. DayZ loaded them in order and connected successfully.
 
@@ -70,7 +78,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 *I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.3.0 keeps the v0.2.0 speed baseline** (`~0.16–0.26 ms` structured/fuzzy search across `9,698` servers, `7 ns` cached frames).
 - **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
 - **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 

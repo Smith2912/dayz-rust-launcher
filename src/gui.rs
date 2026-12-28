@@ -5,7 +5,10 @@ mod art;
 mod browser;
 mod catalog;
 mod desktop;
+mod friends;
+mod intel;
 mod live;
+mod watcher;
 pub fn initial_views(safe_mode: bool) -> pages::Views {
     if safe_mode {
         pages::Views::default()
@@ -77,6 +80,7 @@ struct BootstrapData {
     active_preset: Option<String>,
     news: Option<NewsCache>,
     session: Option<session::Session>,
+    intel: intel::ServerIntel,
 }
 
 #[derive(Default)]
@@ -134,6 +138,7 @@ enum GuiEvent {
     GameSeen(u32),
     GameGone,
     Exited(Option<i32>),
+    DiagnosisReady(Box<crate::diagnostics::Diagnosis>),
     NewsFetched(Result<NewsCache, String>),
     ServerDetail(String, u32, String, String, u32, u32, u32), // ip, port, name, map, players, max, ping_ms
 }
@@ -161,6 +166,13 @@ pub struct LauncherApp {
     mod_watch: mods_page::FolderWatch,
     steam: steam::Steam,
     desktop: desktop::Desktop,
+    pub(super) friends: friends::FriendsRadar,
+    pub(super) intel: intel::ServerIntel,
+    pub(super) watcher: watcher::SlotWatcher,
+    pub(super) watch_auto_join: bool,
+    pending_uri: Option<crate::protocol::ConnectUri>,
+    session_be_events: Vec<(crate::executor::BattlEyeStatusCode, Option<String>)>,
+    pub(super) diagnosis: Option<crate::diagnostics::Diagnosis>,
     review: review::Review,
     peers: review::discovery::Peers,
     views: pages::Views,
@@ -361,9 +373,21 @@ impl LauncherApp {
         };
         views.show_log = cmd.dev_mode;
         views.params.set_command(!params_text.is_empty());
-        let page = pages::START_PAGES[views.default_page];
+        let page = if cmd.connect_uri.is_some() {
+            Page::Servers
+        } else {
+            pages::START_PAGES[views.default_page]
+        };
         let watched = views.watched.clone();
         let safe_mode = cmd.safe_mode;
+        let initial_log = if cmd.invalid_connect_uri {
+            vec![
+                "launcher-rs ready".into(),
+                "Ignored invalid dayz:// link.".into(),
+            ]
+        } else {
+            vec!["launcher-rs ready".into()]
+        };
 
         let mut app = Self {
             #[cfg(debug_assertions)]
@@ -388,6 +412,13 @@ impl LauncherApp {
             mod_watch: Default::default(),
             steam: steam::Steam::default(),
             desktop: desktop::Desktop::new(cc),
+            friends: friends::FriendsRadar::default(),
+            intel: intel::ServerIntel::default(),
+            watcher: watcher::SlotWatcher::default(),
+            watch_auto_join: false,
+            pending_uri: (!offline).then(|| cmd.connect_uri.clone()).flatten(),
+            session_be_events: Vec::new(),
+            diagnosis: None,
             review: Default::default(),
             peers: if offline || safe_mode {
                 Default::default()
@@ -421,7 +452,7 @@ impl LauncherApp {
             news_post: None,
             news_page_idx: 1,
             news_pending: !offline,
-            log: vec!["launcher-rs ready".into()],
+            log: initial_log,
             rx,
             tx: tx.clone(),
             running: false,
@@ -508,6 +539,11 @@ impl LauncherApp {
                     let active_preset = mods_page::last_preset(&presets);
                     let news = news::load_cache(false);
                     let session = (!safe_mode).then(session::Session::load);
+                    let intel = if safe_mode {
+                        intel::ServerIntel::default()
+                    } else {
+                        intel::ServerIntel::load_from_disk()
+                    };
                     crate::perf::mark(&crate::perf::MODS_READY_MS);
                     let _ = tx_b.send(GuiEvent::BootstrapReady(Box::new(BootstrapData {
                         game_version,
@@ -523,6 +559,7 @@ impl LauncherApp {
                         active_preset,
                         news,
                         session,
+                        intel,
                     })));
                 })
                 .ok();
@@ -582,12 +619,26 @@ impl eframe::App for LauncherApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.park_servers();
         self.steam.save_partial_lists();
+        self.intel
+            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
+        if !self.safe_mode && !self.offline() {
+            if let Some(bytes) = self.intel.snapshot_pop_bytes() {
+                let _ = intel::save_pop_bytes(&bytes);
+            }
+        }
         self.save_session();
     }
     #[cfg(not(feature = "glow-backend"))]
     fn on_exit(&mut self) {
         self.park_servers();
         self.steam.save_partial_lists();
+        self.intel
+            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
+        if !self.safe_mode && !self.offline() {
+            if let Some(bytes) = self.intel.snapshot_pop_bytes() {
+                let _ = intel::save_pop_bytes(&bytes);
+            }
+        }
         self.save_session();
     }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -613,6 +664,14 @@ impl eframe::App for LauncherApp {
             tracing::info!("steam.connect took {:?}", t.elapsed());
             crate::perf::mark(&crate::perf::STEAM_INIT_MS);
             self.update_ownership();
+            if let Some(client) = self.steam.client.clone() {
+                if self.friends.poll(&client, true) {
+                    self.browser.bump_rev();
+                    if self.tab == servers_page::ServerList::Friends {
+                        self.merge_friend_servers();
+                    }
+                }
+            }
             if self.page == Page::Servers && self.tab.public() {
                 self.warm_lists(false);
             }
@@ -626,6 +685,29 @@ impl eframe::App for LauncherApp {
             }
             for error in self.steam.download_errors(self.preparing.as_ref()) {
                 self.fail(error);
+            }
+            if !self.offline() {
+                if let Some(client) = self.steam.client.clone() {
+                    if self.friends.poll(&client, false) {
+                        self.browser.bump_rev();
+                        if self.tab == servers_page::ServerList::Friends {
+                            self.merge_friend_servers();
+                        }
+                    }
+                }
+                self.watcher.tick(&self.steam.engine, &self.tx, ctx);
+                self.intel
+                    .flush_notes_if_due(false, !self.safe_mode && !self.offline());
+                if !self.steam_deferred && self.bootstrap_done {
+                    if let Some(uri) = self.pending_uri.take() {
+                        let mut row = self.direct_row(uri.ip, uri.port);
+                        if let Some(q) = uri.query_port {
+                            row.query = format!("{}:{q}", row.ip);
+                        }
+                        self.page = Page::Servers;
+                        self.begin_join(row);
+                    }
+                }
             }
         }
         if self.page != Page::Servers && self.browser.mods {
@@ -786,6 +868,77 @@ impl eframe::App for LauncherApp {
                     16.,
                     Color32::WHITE,
                 );
+                if let Some(target) = self.watcher.target.clone() {
+                    let sname: String = target
+                        .row
+                        .display_name()
+                        .unwrap_or(&target.row.ip)
+                        .chars()
+                        .take(24)
+                        .collect();
+                    let cy = footer.center().y - 1.;
+                    match target.state {
+                        watcher::WatchState::Watching => {
+                            let counts = match target.last_players {
+                                Some((p, m)) => format!("{p}/{m}"),
+                                None => "…".to_owned(),
+                            };
+                            let age = target
+                                .last_reply
+                                .or(target.last_probe)
+                                .map(|t| format!(" · {}s ago", t.elapsed().as_secs()))
+                                .unwrap_or_default();
+                            let msg = format!("Watching {sname}: {counts}{age}");
+                            if widgets::button(
+                                ui,
+                                rect(w - 86., cy - 12., 64., 24.),
+                                "Stop",
+                                false,
+                            ) {
+                                self.watcher.stop();
+                            }
+                            ui.painter().display_text(
+                                pos2(w - 96., cy),
+                                Align2::RIGHT_CENTER,
+                                msg,
+                                FontId::proportional(13.),
+                                MUTED,
+                            );
+                        }
+                        watcher::WatchState::SlotOpened {
+                            players,
+                            max_players,
+                        } => {
+                            let msg = format!("Slot open! {sname} ({players}/{max_players})");
+                            if widgets::button(
+                                ui,
+                                rect(w - 94., cy - 12., 72., 24.),
+                                "Dismiss",
+                                false,
+                            ) {
+                                self.watcher.stop();
+                            }
+                            if widgets::button(
+                                ui,
+                                rect(w - 166., cy - 12., 66., 24.),
+                                "Join",
+                                true,
+                            ) {
+                                let row = target.row.clone();
+                                self.watcher.stop();
+                                self.page = Page::Servers;
+                                self.begin_join(row);
+                            }
+                            ui.painter().display_text(
+                                pos2(w - 176., cy),
+                                Align2::RIGHT_CENTER,
+                                msg,
+                                FontId::proportional(13.),
+                                Color32::from_rgb(0x00, 0xFF, 0xAA),
+                            );
+                        }
+                    }
+                }
                 for i in 0..4 {
                     for j in 0..=i {
                         ui.painter().rect_filled(
@@ -950,6 +1103,85 @@ impl LauncherApp {
                 .map(u64::from)
                 .collect();
         }
+    }
+    pub(super) fn merge_friend_servers(&mut self) {
+        let mut need_details = false;
+        let friend_list = self.friends.servers.clone();
+        for fs in friend_list {
+            let port = if fs.game_port != 0 {
+                fs.game_port as u32
+            } else {
+                fs.query_port as u32
+            };
+            let ip_s = fs.ip.to_string();
+            if self.servers.iter().any(|r| r.ip == ip_s && r.port == port) {
+                continue;
+            }
+            let mut row = self
+                .browser
+                .favorites
+                .iter()
+                .find(|r| r.ip == ip_s && r.port == port)
+                .or_else(|| {
+                    self.steam
+                        .catalogs
+                        .values()
+                        .flat_map(|c| c.parked.iter())
+                        .find(|r| r.ip == ip_s && r.port == port)
+                })
+                .cloned()
+                .unwrap_or_else(|| ServerRow {
+                    ip: ip_s.clone(),
+                    port,
+                    query: if fs.query_port != 0 {
+                        format!("{ip_s}:{}", fs.query_port)
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                });
+            if row.query.is_empty() && fs.query_port != 0 {
+                row.query = format!("{ip_s}:{}", fs.query_port);
+            }
+            row.rebuild_index();
+            row.fav = self.browser.is_fav(&row);
+            if row.name.is_none() {
+                need_details = true;
+            }
+            self.servers.push(row);
+        }
+        self.browser.bump_rev();
+        if need_details && !self.offline() {
+            servers_page::kick_detail_fetch(self);
+        }
+    }
+    pub(super) fn run_diagnostics(&mut self, exit_code: Option<i32>, recent_only: bool) {
+        let mods: Vec<crate::diagnostics::ModHint> = self
+            .mod_list
+            .iter()
+            .map(|m| crate::diagnostics::ModHint {
+                name: m.display.clone(),
+                steam_id: m.steam_id,
+                path: m.path.clone(),
+            })
+            .collect();
+        let be_events = if recent_only {
+            std::mem::take(&mut self.session_be_events)
+        } else {
+            self.session_be_events.clone()
+        };
+        let game_dir = Some(self.paths.game_dir.clone());
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        std::thread::Builder::new()
+            .name("crash-diagnostics".into())
+            .spawn(move || {
+                let diag =
+                    crate::diagnostics::analyze_latest(exit_code, be_events, mods, game_dir, recent_only);
+                let _ = tx.send(GuiEvent::DiagnosisReady(Box::new(diag)));
+                ctx.request_repaint();
+            })
+            .ok();
     }
     fn rail(&mut self, ui: &mut egui::Ui, h: f32) {
         let pages = pages::START_PAGES;
@@ -1239,6 +1471,8 @@ impl LauncherApp {
             params.iter().any(|p| p.starts_with("-connect="))
         );
         self.push_log(format!("Launching game (BE={use_be})"));
+        self.watcher.stop();
+        self.session_be_events.clear();
         self.save_session();
         self.running = true;
         self.be_status = "starting".into();
@@ -1255,10 +1489,18 @@ impl LauncherApp {
                 GuiEvent::Be(BeEvent::Status(s)) => {
                     self.be_status = format!("{:?}", s);
                     self.push_log(format!("BE: {:?}", s));
+                    self.session_be_events.push((s, None));
+                    if self.session_be_events.len() > 64 {
+                        self.session_be_events.drain(..16);
+                    }
                 }
                 GuiEvent::Be(BeEvent::StatusWithMessage(s, m)) => {
                     self.be_status = format!("{:?}", s);
                     self.push_log(format!("BE {:?}: {}", s, m));
+                    self.session_be_events.push((s, Some(m)));
+                    if self.session_be_events.len() > 64 {
+                        self.session_be_events.drain(..16);
+                    }
                 }
                 GuiEvent::Be(BeEvent::GameLaunched) => {
                     self.push_log("BE: launching game".to_string())
@@ -1319,6 +1561,8 @@ impl LauncherApp {
                     self.presets = data.presets;
                     self.active_preset = data.active_preset;
                     self.news = data.news;
+                    self.intel = data.intel;
+                    self.browser.bump_rev();
                     if let Some(state) = data.session {
                         if let Some(be) = state.be {
                             self.use_be = be || self.cmd_use_be;
@@ -1417,6 +1661,15 @@ impl LauncherApp {
                     self.running = false;
                     self.pending_join = None;
                     self.be_status = "ready".into();
+                    let has_be_err = self.session_be_events.iter().any(|(s, _)| s.is_error());
+                    if !self.offline() && (code != Some(0) || has_be_err) {
+                        self.run_diagnostics(code, true);
+                    } else {
+                        self.session_be_events.clear();
+                    }
+                }
+                GuiEvent::DiagnosisReady(diag) => {
+                    self.diagnosis = Some(*diag);
                 }
                 GuiEvent::NewsFetched(Ok(cache)) => {
                     self.push_log(format!("news: {} posts", cache.posts.len()));
@@ -1430,16 +1683,41 @@ impl LauncherApp {
                     self.news_page_idx = self.news_page_idx.min(cached.div_ceil(10).max(1) as u32);
                 }
                 GuiEvent::ServerDetail(ip, port, name, map, players, max, ping) => {
+                    if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
+                        if max > 0 && port <= u16::MAX as u32 {
+                            self.intel.record_sample(
+                                (u32::from(addr), port as u16),
+                                intel::now_unix_mins(),
+                                players.min(u16::MAX as u32) as u16,
+                                max.min(u16::MAX as u32) as u16,
+                            );
+                        }
+                    }
                     for s in self.servers.iter_mut() {
                         if s.ip == ip && s.port == port {
-                            s.name = Some(name);
-                            s.map = map;
+                            s.name = Some(name.clone());
+                            s.map = map.clone();
                             s.players = Some(players);
                             s.max_players = Some(max);
                             s.ping_ms = Some(ping);
                             s.rebuild_index();
                             self.browser.bump_rev();
                             break;
+                        }
+                    }
+                    if let Some((row, auto_join)) =
+                        self.watcher
+                            .on_detail(&ip, port, &name, &map, players, max, ping)
+                    {
+                        self.desktop.alert_slot_open(auto_join);
+                        self.push_log(format!(
+                            "Slot open on {}: {players}/{max}.",
+                            row.display_name().unwrap_or(&row.ip)
+                        ));
+                        if auto_join && !self.running {
+                            self.watcher.stop();
+                            self.page = Page::Servers;
+                            self.begin_join(row);
                         }
                     }
                 }

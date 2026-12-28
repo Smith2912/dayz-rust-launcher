@@ -143,6 +143,26 @@ Stage trace on the decoupled `glow-backend` release build: `elev=8ms paths=8ms w
   - **Ctrl+Shift+P** (or **Options → Launcher Options → Show performance HUD**) toggles an optional lightweight overlay showing frame ms / FPS, Working Set RAM, UDP sent/received/in-flight counts, last filter µs, and hash GB/s.
   - **Options → Launcher Options → Server refresh speed** selects `Safe` (160 in-flight / 700 pkt/s), `Fast` (default adaptive, 420 / 2,400), or `Ludicrous` (1,100 / 5,500).
 
+### v0.3.0 Smart Server Intelligence & Zero-Friction Join
+
+Built on top of the `v0.2.0` release with zero new crate dependencies and zero compiler warnings (`dayz-launcher-rs.exe` is `11,778,048` B, +285 KB vs `v0.2.0`; 91 passing unit tests, 0 failed, 17 ignored).
+
+- **Steam Friends-on-server radar (`src/gui/friends.rs`):** Polls `ISteamFriends::GetFriendGamePlayed` every 10 s from local Steam client memory (zero network traffic, never writes friend Steam IDs or persona names to disk). Indexes `(ip_u32, game_port)` with `query_port` fallback, renders inline emerald badges/tooltips on matching server rows, merges live friend servers into the **Friends** tab, and backs the `friend` search token.
+- **Instant fuzzy & structured tag search (`src/gui/browser.rs`):** Parses structured tokens once per query outside the row loop (`map:`, `note:`, `ping:<`/`<=`/`>`/`>=`, `players:`, `1pp`/`3pp`, `modded`/`vanilla`, `unlocked`/`locked`, `nonfull`/`nonempty`/`empty`, `be`, `day`/`night`, `friend`, `fav`, `noted`). Free terms use SIMD `memchr::memmem` first, falling back to zero-allocation tight-subsequence and word-initial acronym matching (`wwpve`, `skhl`, `livnia`, `chrns`).
+- **Personal server notes & passive population history (`src/gui/intel.rs`):** Loaded off the UI thread during bootstrap. Notes save atomically to `%LOCALAPPDATA%\dayz-launcher-rs\server-intel-v1.json` (512-char cap, control-char stripped, searchable in main search and `note:`). Population samples persist in CRC32-checked `%LOCALAPPDATA%\dayz-launcher-rs\pop-history-v1.bin` (`DZPOP001` v1, 15-min dedupe, 48 samples/server, 2,500-server cap prioritizing favorites and noted servers). Rendered as a sparkline with hover tooltip and note editor inside the expanded server card (`src/gui/servers_page.rs`).
+- **Post-crash / kick RPT & BattlEye diagnostic analyzer (`src/diagnostics.rs`):** Reads up to 128 KiB tails of the newest `DayZ_x64_*.RPT`, `crash_*.log`, and matching `script_<stamp>.log` under `%LOCALAPPDATA%\DayZ`, plus in-session `BeEvent` messages. Runs automatically on abnormal exit / BE error or on demand (**BattlEye → Analyze Last Crash / Kick** and **Launcher log**). Redacts `C:\Users\<name>\` to `%USERPROFILE%`, detects BE file blocks, service/init errors, PBO/signature/missing-addon kicks, script crashes, GPU/memory crashes, and Windows exit codes, and attributes Workshop culprit mods for one-click **Verify & Repair Mod**.
+- **Opt-in `dayz://` protocol handler (`src/protocol.rs`, `src/params.rs`):** Strictly validates `dayz://connect/<ipv4>[:<port>][/<query_port>]` (rejects control chars, whitespace, `?`, `#`, `@`, `\`, extra segments, unspecified/multicast/broadcast IPs, and port `0`). Strips all `dayz://` args in `CommandParameters::parse` so they never reach `DayZ_x64.exe`, and routes valid links into the One-Click Join Review modal. Registration under `HKCU\Software\Classes\dayz` (zero UAC) is strictly opt-in under **Options → Launcher Options → Desktop Integration**.
+- **Opt-in single-server slot watcher (`src/gui/watcher.rs`, `src/gui/desktop.rs`, `src/gui/a2s_engine.rs`):** Polls only the selected server every 3 s via `a2s_engine::enqueue_details` (also fixes `silent_finish` generation cleanup in `GenState::maybe_finish`). Alerts on `players < max_players` using Win32 `MessageBeep` + `FlashWindowEx` and footer **Join** / **Dismiss** actions; **Auto-Join when open** defaults to off.
+
+#### Local browser benchmark (`v0.3.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 280 | `542 µs` | `7.68 µs` (85 hits) | `2.08 µs` (20 hits) | `7 ns` | `110 ns` |
+| Community | 9,698 | `10.45 ms` | `262.1 µs` (3,310 hits) | `158.6 µs` (2,254 hits) | `7 ns` | `716 ns` |
+
+`installed_theme` passed in `0.02 s`.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

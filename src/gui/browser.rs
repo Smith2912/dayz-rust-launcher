@@ -119,9 +119,17 @@ pub(super) fn compute_index(row: &ServerRow) -> RowIndex {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct SearchContext<'a> {
+    pub friends: Option<&'a super::friends::FriendsRadar>,
+    pub intel: Option<&'a super::intel::ServerIntel>,
+}
+
 #[derive(Clone, PartialEq, Default)]
 struct CacheKey {
     rev: u64,
+    friends_rev: u64,
+    notes_rev: u64,
     row_len: usize,
     tab: Option<ServerList>,
     search: String,
@@ -130,6 +138,193 @@ struct CacheKey {
     choices: [usize; 4],
     order: usize,
     reverse: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Cmp {
+    Lt(u32),
+    Le(u32),
+    Gt(u32),
+    Ge(u32),
+}
+
+impl Cmp {
+    #[inline]
+    fn matches(self, value: u32) -> bool {
+        match self {
+            Self::Lt(n) => value < n,
+            Self::Le(n) => value <= n,
+            Self::Gt(n) => value > n,
+            Self::Ge(n) => value >= n,
+        }
+    }
+}
+
+fn parse_cmp(raw: &str, default_max: bool) -> Option<Cmp> {
+    if let Some(rest) = raw.strip_prefix("<=") {
+        Some(Cmp::Le(rest.parse().ok()?))
+    } else if let Some(rest) = raw.strip_prefix(">=") {
+        Some(Cmp::Ge(rest.parse().ok()?))
+    } else if let Some(rest) = raw.strip_prefix('<') {
+        Some(Cmp::Lt(rest.parse().ok()?))
+    } else if let Some(rest) = raw.strip_prefix('>') {
+        Some(Cmp::Gt(rest.parse().ok()?))
+    } else {
+        let n = raw.parse().ok()?;
+        Some(if default_max { Cmp::Le(n) } else { Cmp::Ge(n) })
+    }
+}
+
+struct ParsedQuery {
+    map_terms: Vec<memmem::Finder<'static>>,
+    note_terms: Vec<memmem::Finder<'static>>,
+    free_terms: Vec<(Vec<u8>, memmem::Finder<'static>, bool)>,
+    ping_cmp: Option<Cmp>,
+    players_cmp: Option<Cmp>,
+    perspective: Option<bool>, // Some(true) = 1pp, Some(false) = 3pp
+    modded: Option<bool>,
+    locked: Option<bool>,
+    nonfull: bool,
+    nonempty: bool,
+    empty: bool,
+    battleye: bool,
+    day: Option<bool>,
+    friend: bool,
+    fav: bool,
+    noted: bool,
+}
+
+impl ParsedQuery {
+    fn parse(raw: &str) -> Self {
+        let mut q = Self {
+            map_terms: Vec::new(),
+            note_terms: Vec::new(),
+            free_terms: Vec::new(),
+            ping_cmp: None,
+            players_cmp: None,
+            perspective: None,
+            modded: None,
+            locked: None,
+            nonfull: false,
+            nonempty: false,
+            empty: false,
+            battleye: false,
+            day: None,
+            friend: false,
+            fav: false,
+            noted: false,
+        };
+        for raw_tok in raw.split_whitespace() {
+            let tok = raw_tok.to_lowercase();
+            if let Some(v) = tok.strip_prefix("map:") {
+                if !v.is_empty() {
+                    q.map_terms
+                        .push(memmem::Finder::new(v.as_bytes()).into_owned());
+                }
+                continue;
+            }
+            if let Some(v) = tok.strip_prefix("note:") {
+                if !v.is_empty() {
+                    q.note_terms
+                        .push(memmem::Finder::new(v.as_bytes()).into_owned());
+                }
+                continue;
+            }
+            if let Some(v) = tok.strip_prefix("ping:") {
+                if let Some(cmp) = parse_cmp(v, true) {
+                    q.ping_cmp = Some(cmp);
+                    continue;
+                }
+            }
+            if let Some(v) = tok.strip_prefix("players:") {
+                if let Some(cmp) = parse_cmp(v, false) {
+                    q.players_cmp = Some(cmp);
+                    continue;
+                }
+            }
+            match tok.as_str() {
+                "1pp" | "fpp" => q.perspective = Some(true),
+                "3pp" | "tpp" => q.perspective = Some(false),
+                "modded" => q.modded = Some(true),
+                "vanilla" => q.modded = Some(false),
+                "unlocked" | "nopass" => q.locked = Some(false),
+                "locked" => q.locked = Some(true),
+                "nonfull" | "open" => q.nonfull = true,
+                "nonempty" | "active" => q.nonempty = true,
+                "empty" => q.empty = true,
+                "be" | "battleye" => q.battleye = true,
+                "day" => q.day = Some(true),
+                "night" => q.day = Some(false),
+                "friend" | "friends" => q.friend = true,
+                "fav" | "favorite" | "favorites" => q.fav = true,
+                "noted" | "notes" => q.noted = true,
+                _ => {
+                    let bytes = tok.into_bytes();
+                    let finder = memmem::Finder::new(&bytes).into_owned();
+                    let allow_fuzzy =
+                        bytes.len() >= 3 && bytes.iter().any(|b| b.is_ascii_alphabetic());
+                    q.free_terms.push((bytes, finder, allow_fuzzy));
+                }
+            }
+        }
+        q
+    }
+}
+
+/// Zero-allocation ordered-subsequence fuzzy fallback.
+/// Accepts either a tight subsequence (typos/abbreviations) or a word-initial
+/// acronym/prefix chain (e.g. "wwpve" -> "weekend warriors pve cherno").
+fn fuzzy_match(needle: &[u8], haystack: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let Some(mut start) = memchr::memchr(first, haystack) else {
+        return false;
+    };
+    let max_span = needle.len() * 2 + 2;
+    loop {
+        if haystack.len() - start < needle.len() {
+            break;
+        }
+        // 1. Tight ordered subsequence starting at `start`.
+        let mut ni = 1;
+        let limit = (start + max_span).min(haystack.len());
+        let mut hi = start + 1;
+        while hi < limit && ni < needle.len() {
+            if haystack[hi] == needle[ni] {
+                ni += 1;
+            }
+            hi += 1;
+        }
+        if ni == needle.len() {
+            return true;
+        }
+        // 2. Next occurrence of first byte.
+        match memchr::memchr(first, &haystack[start + 1..]) {
+            Some(rel) => start = start + 1 + rel,
+            None => break,
+        }
+    }
+    // 3. Word-initial / acronym prefix chain.
+    let mut ni = 0;
+    let mut prev_is_alnum = false;
+    let mut in_word_match = false;
+    for &b in haystack {
+        let is_alnum = b.is_ascii_alphanumeric();
+        let word_start = is_alnum && !prev_is_alnum;
+        if (word_start || in_word_match) && b == needle[ni] {
+            ni += 1;
+            in_word_match = true;
+            if ni == needle.len() {
+                return true;
+            }
+        } else if !is_alnum || !word_start {
+            in_word_match = false;
+        }
+        prev_is_alnum = is_alnum;
+    }
+    false
 }
 
 #[derive(Default)]
@@ -192,7 +387,44 @@ impl ServerList {
                 std::mem::take(&mut app.steam.catalogs.entry(self).or_default().parked)
             }
             Self::Favorites => app.browser.favorites.clone(),
-            Self::Friends => load_list("Servers.Friends.json"),
+            Self::Friends => {
+                let mut rows = load_list("Servers.Friends.json");
+                for fs in &app.friends.servers {
+                    let port = if fs.game_port != 0 {
+                        fs.game_port as u32
+                    } else {
+                        fs.query_port as u32
+                    };
+                    let ip_s = fs.ip.to_string();
+                    if rows.iter().any(|r| r.ip == ip_s && r.port == port) {
+                        continue;
+                    }
+                    let known = app
+                        .browser
+                        .favorites
+                        .iter()
+                        .find(|r| r.ip == ip_s && r.port == port)
+                        .or_else(|| {
+                            app.steam
+                                .catalogs
+                                .values()
+                                .flat_map(|c| c.parked.iter())
+                                .find(|r| r.ip == ip_s && r.port == port)
+                        })
+                        .cloned();
+                    rows.push(known.unwrap_or_else(|| ServerRow {
+                        ip: ip_s.clone(),
+                        port,
+                        query: if fs.query_port != 0 {
+                            format!("{ip_s}:{}", fs.query_port)
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    }));
+                }
+                rows
+            }
             Self::Recent => {
                 let mut rows = app.session.recent.clone();
                 for row in recent(&app.browser.favorites) {
@@ -585,8 +817,23 @@ impl Browser {
         }
     }
 
+    #[cfg(test)]
     pub fn visible_cached(&mut self, rows: &[ServerRow], search: &str, tab: ServerList) -> &[usize] {
+        self.visible_cached_with(rows, search, tab, SearchContext::default())
+    }
+
+    pub fn visible_cached_with(
+        &mut self,
+        rows: &[ServerRow],
+        search: &str,
+        tab: ServerList,
+        ctx: SearchContext<'_>,
+    ) -> &[usize] {
+        let friends_rev = ctx.friends.map_or(0, |f| f.rev);
+        let notes_rev = ctx.intel.map_or(0, |i| i.notes_rev);
         let key_matches = self.cache_key.rev == self.data_rev
+            && self.cache_key.friends_rev == friends_rev
+            && self.cache_key.notes_rev == notes_rev
             && self.cache_key.row_len == rows.len()
             && self.cache_key.tab == Some(tab)
             && self.cache_key.order == self.order
@@ -599,7 +846,7 @@ impl Browser {
             return &self.cached_visible;
         }
         let start = std::time::Instant::now();
-        let next = self.visible(rows, search);
+        let next = self.visible_with(rows, search, ctx);
         crate::perf::FILTER_US.store(
             start.elapsed().as_micros().min(u64::MAX as u128) as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -607,6 +854,8 @@ impl Browser {
         self.cached_visible = next;
         self.cache_key = CacheKey {
             rev: self.data_rev,
+            friends_rev,
+            notes_rev,
             row_len: rows.len(),
             tab: Some(tab),
             search: search.to_owned(),
@@ -627,7 +876,17 @@ impl Browser {
         self.cached_visible = v;
     }
 
+    #[cfg(test)]
     pub fn visible(&self, rows: &[ServerRow], search: &str) -> Vec<usize> {
+        self.visible_with(rows, search, SearchContext::default())
+    }
+
+    pub fn visible_with(
+        &self,
+        rows: &[ServerRow],
+        search: &str,
+        ctx: SearchContext<'_>,
+    ) -> Vec<usize> {
         let q_trim = search.trim();
         let c_name = self.criteria[0].trim();
         let c_ip = self.criteria[1].trim();
@@ -649,13 +908,12 @@ impl Browser {
             };
         }
 
-        let q = q_trim.to_lowercase();
+        let parsed = (!q_trim.is_empty()).then(|| ParsedQuery::parse(q_trim));
         let name = c_name.to_lowercase();
         let ip = c_ip.to_lowercase();
         let map = c_map.to_lowercase();
         let ping_limit = c_ping.parse::<u32>().ok();
 
-        let q_find = (!q.is_empty()).then(|| memmem::Finder::new(q.as_bytes()));
         let name_find = (!name.is_empty()).then(|| memmem::Finder::new(name.as_bytes()));
         let ip_find = (!ip.is_empty()).then(|| memmem::Finder::new(ip.as_bytes()));
         let map_find = (!map.is_empty()).then(|| memmem::Finder::new(map.as_bytes()));
@@ -678,12 +936,13 @@ impl Browser {
                 2 if !s.players.is_some_and(|p| p > 0) => continue,
                 _ => {}
             }
-            let (has_day, is_day, is_no3rd, is_mod) = if s.indexed {
+            let (has_day, is_day, is_no3rd, is_mod, is_be) = if s.indexed {
                 (
                     s.index.has(FLAG_HAS_DAY),
                     s.index.has(FLAG_IS_DAY),
                     s.index.has(FLAG_NO3RD),
                     s.index.has(FLAG_MODDED),
+                    s.index.has(FLAG_BATTLEYE),
                 )
             } else {
                 let d = s.day();
@@ -692,6 +951,7 @@ impl Browser {
                     d == Some(true),
                     s.tags.contains("no3rd"),
                     s.tags.contains("mod"),
+                    s.tags.contains("battleye"),
                 )
             };
             match self.choices[1] {
@@ -714,16 +974,124 @@ impl Browser {
                     continue;
                 }
             }
-            if let Some(ref f) = q_find {
-                let hit_name = if s.indexed {
-                    f.find(s.index.name_lower.as_bytes()).is_some()
-                } else {
-                    s.name
-                        .as_deref()
-                        .is_some_and(|n| f.find(n.to_lowercase().as_bytes()).is_some())
-                };
-                if !hit_name && f.find(s.ip.as_bytes()).is_none() {
+            if let Some(ref q) = parsed {
+                if let Some(cmp) = q.ping_cmp {
+                    if !s.ping_ms.is_some_and(|v| cmp.matches(v)) {
+                        continue;
+                    }
+                }
+                if let Some(cmp) = q.players_cmp {
+                    if !s.players.is_some_and(|v| cmp.matches(v)) {
+                        continue;
+                    }
+                }
+                match q.perspective {
+                    Some(true) if !is_no3rd => continue,
+                    Some(false) if is_no3rd => continue,
+                    _ => {}
+                }
+                match q.modded {
+                    Some(true) if !is_mod => continue,
+                    Some(false) if is_mod => continue,
+                    _ => {}
+                }
+                match q.locked {
+                    Some(true) if !s.locked => continue,
+                    Some(false) if s.locked => continue,
+                    _ => {}
+                }
+                if q.nonfull && s.max_players.is_some() && s.players == s.max_players {
                     continue;
+                }
+                if q.nonempty && !s.players.is_some_and(|p| p > 0) {
+                    continue;
+                }
+                if q.empty && s.players != Some(0) {
+                    continue;
+                }
+                if q.battleye && !is_be {
+                    continue;
+                }
+                match q.day {
+                    Some(true) if !(has_day && is_day) => continue,
+                    Some(false) if !(has_day && !is_day) => continue,
+                    _ => {}
+                }
+                if q.friend && !ctx.friends.is_some_and(|fr| fr.has_friends(s)) {
+                    continue;
+                }
+                if q.fav && !s.fav {
+                    continue;
+                }
+                let note_lower = if q.noted || !q.note_terms.is_empty() || !q.free_terms.is_empty() {
+                    ctx.intel
+                        .and_then(|intel| super::intel::key_for(s).and_then(|k| intel.note_lower(k)))
+                } else {
+                    None
+                };
+                if q.noted && note_lower.is_none() {
+                    continue;
+                }
+                if !q.map_terms.is_empty() {
+                    let map_ok = if s.indexed {
+                        let mb = s.index.map_lower.as_bytes();
+                        q.map_terms.iter().all(|f| f.find(mb).is_some())
+                    } else {
+                        let ml = s.map.to_lowercase();
+                        let mb = ml.as_bytes();
+                        q.map_terms.iter().all(|f| f.find(mb).is_some())
+                    };
+                    if !map_ok {
+                        continue;
+                    }
+                }
+                if !q.note_terms.is_empty() {
+                    let Some(nl) = note_lower else {
+                        continue;
+                    };
+                    let nb = nl.as_bytes();
+                    if !q.note_terms.iter().all(|f| f.find(nb).is_some()) {
+                        continue;
+                    }
+                }
+                if !q.free_terms.is_empty() {
+                    let name_owned;
+                    let name_bytes = if s.indexed {
+                        s.index.name_lower.as_bytes()
+                    } else {
+                        name_owned = s
+                            .name
+                            .as_deref()
+                            .map(str::to_lowercase)
+                            .unwrap_or_default();
+                        name_owned.as_bytes()
+                    };
+                    let map_owned;
+                    let map_bytes = if s.indexed {
+                        s.index.map_lower.as_bytes()
+                    } else {
+                        map_owned = s.map.to_lowercase();
+                        map_owned.as_bytes()
+                    };
+                    let ip_bytes = s.ip.as_bytes();
+                    let note_bytes = note_lower.map(str::as_bytes).unwrap_or(&[]);
+                    let mut all_ok = true;
+                    for (raw_bytes, finder, allow_fuzzy) in &q.free_terms {
+                        let hit = finder.find(name_bytes).is_some()
+                            || finder.find(ip_bytes).is_some()
+                            || finder.find(map_bytes).is_some()
+                            || (!note_bytes.is_empty() && finder.find(note_bytes).is_some())
+                            || (*allow_fuzzy
+                                && (fuzzy_match(raw_bytes, name_bytes)
+                                    || fuzzy_match(raw_bytes, map_bytes)));
+                        if !hit {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if !all_ok {
+                        continue;
+                    }
                 }
             }
             if let Some(ref f) = name_find {
@@ -907,5 +1275,83 @@ mod tests {
         assert_eq!(browser.visible(&rows, ""), vec![1, 0]);
         browser.criteria[3] = "20".into();
         assert_eq!(browser.visible(&rows, "OTHER"), vec![1]);
+    }
+    #[test]
+    fn structured_tags_and_fuzzy_matching() {
+        let mut r0 = ServerRow {
+            ip: "192.0.2.1".into(),
+            port: 2302,
+            name: Some("Weekend Warriors PVE Cherno".into()),
+            map: "Sakhal".into(),
+            players: Some(45),
+            max_players: Some(60),
+            ping_ms: Some(45),
+            fav: true,
+            locked: false,
+            tags: "battleye,mod,no3rd,12:00".into(),
+            ..Default::default()
+        };
+        r0.rebuild_index();
+        let mut r1 = ServerRow {
+            ip: "192.0.2.2".into(),
+            port: 2302,
+            name: Some("Vanilla Full Night".into()),
+            map: "Livonia".into(),
+            players: Some(60),
+            max_players: Some(60),
+            ping_ms: Some(110),
+            fav: false,
+            locked: true,
+            tags: "battleye,02:00".into(),
+            ..Default::default()
+        };
+        r1.rebuild_index();
+        let mut r2 = ServerRow {
+            ip: "192.0.2.3".into(),
+            port: 2302,
+            name: Some("Empty Sandbox".into()),
+            map: "Chernarusplus".into(),
+            players: Some(0),
+            max_players: Some(40),
+            ping_ms: Some(70),
+            fav: false,
+            locked: false,
+            tags: "10:00".into(),
+            ..Default::default()
+        };
+        r2.rebuild_index();
+        let rows = [r0, r1, r2];
+
+        let mut radar = super::super::friends::FriendsRadar::default();
+        radar.apply_snapshot(vec![(
+            std::net::Ipv4Addr::new(192, 0, 2, 1),
+            2302,
+            0,
+            "Alice".into(),
+        )]);
+        let mut intel = super::super::intel::ServerIntel::default();
+        intel.set_note(super::super::intel::key_for(&rows[0]).unwrap(), "Wipe Friday".into());
+
+        let ctx = SearchContext {
+            friends: Some(&radar),
+            intel: Some(&intel),
+        };
+        let b = Browser::default();
+        assert_eq!(
+            b.visible_with(
+                &rows,
+                "map:sakhal ping:<80 ping:<=45 players:>20 1pp modded unlocked nonfull nonempty be day friend fav noted note:wipe",
+                ctx
+            ),
+            vec![0]
+        );
+        assert_eq!(b.visible_with(&rows, "3pp vanilla night locked", ctx), vec![1]);
+        assert_eq!(b.visible_with(&rows, "empty", ctx), vec![2]);
+        assert_eq!(b.visible_with(&rows, "wwpve", ctx), vec![0]);
+        assert_eq!(b.visible_with(&rows, "skhl", ctx), vec![0]);
+        assert_eq!(b.visible_with(&rows, "livnia", ctx), vec![1]);
+        assert_eq!(b.visible_with(&rows, "chrns", ctx), vec![2]);
+        assert!(b.visible_with(&rows, "xyz", ctx).is_empty());
+        assert_eq!(b.visible_with(&rows, "friday", ctx), vec![0]);
     }
 }

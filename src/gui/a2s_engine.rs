@@ -95,11 +95,14 @@ struct GenState {
 
 impl GenState {
     fn maybe_finish(&mut self, generation: u64) {
-        if self.finished_sent || self.cancelled || self.silent_finish {
+        if self.finished_sent || self.cancelled {
             return;
         }
         if self.dir_done && self.pending_items == 0 && self.pending_rsa.load(Relaxed) == 0 {
             self.finished_sent = true;
+            if self.silent_finish {
+                return;
+            }
             let summary = format!(
                 "{} live replies from {} UDP endpoints, {} retries in {:.2}s",
                 self.good,

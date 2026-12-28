@@ -44,7 +44,7 @@
 
 Seamless DayZ dark/red visual theme with optional expanded Pro views. Every feature wave is gated by Phase 1's performance budgets.
 
-### Wave 1 (v0.3) — Smart Server Intelligence + Zero-Friction Join
+### Wave 1 (v0.3) — Smart Server Intelligence + Zero-Friction Join *(Shipped in `v0.3.0`)*
 - **Default-on passive features:**
   - Steam Friends-on-server radar (`ISteamFriends::GetFriendGamePlayed`).
   - Instant fuzzy and structured tag search (e.g., `map:sakhal ping:<80 1pp`).
@@ -53,6 +53,7 @@ Seamless DayZ dark/red visual theme with optional expanded Pro views. Every feat
 - **Opt-in features:**
   - `dayz://` HKCU protocol registration (zero UAC).
   - Slot-open auto-queue single-server A2S watcher with toast/sound/auto-join.
+- **Verified gates:** 91/91 unit tests passing, 0 compiler warnings, `benchmark_local_browser` on 9,698 Community rows at `262.1 µs` filter+sort / `158.6 µs` smart+tag / `7 ns` cached hit, `installed_theme` passed, EXE `11,778,048` B.
 
 ### Wave 2 (v0.4) — Power-User Mod & Disk Manager
 - Orphaned GB Workshop cleaner.

@@ -173,6 +173,7 @@ impl LauncherApp {
         }
     }
     pub(super) fn finish_public(&mut self, list: ServerList) {
+        let writable = !self.safe_mode && !self.offline();
         let book = self.steam.catalogs.entry(list).or_default();
         let active = self.tab == list;
         let mut rows = if active {
@@ -188,10 +189,17 @@ impl LauncherApp {
             book.started.map(|t| t.elapsed())
         );
         if book.received > 0 {
+            self.intel.record_rows(&rows, &self.browser.fav_set);
+            let pop_bytes = writable
+                .then(|| self.intel.snapshot_pop_bytes())
+                .flatten();
             let snapshot = rows.clone();
-            self.steam
-                .writes
-                .push(std::thread::spawn(move || list.save_servers(&snapshot)));
+            self.steam.writes.push(std::thread::spawn(move || {
+                list.save_servers(&snapshot);
+                if let Some(bytes) = pop_bytes {
+                    let _ = super::intel::save_pop_bytes(&bytes);
+                }
+            }));
         }
         if active {
             self.servers = rows;
@@ -289,6 +297,18 @@ mod tests {
                 std::hint::black_box(browser.visible_cached(&rows, "a", list));
             }
             let cached_avg = t_cached.elapsed() / 10_000;
+            // Measure structured + fuzzy query on the same catalog
+            browser.order = 1;
+            browser.criteria[2].clear();
+            let t_smart = Instant::now();
+            let mut smart_count = 0;
+            for _ in 0..100 {
+                smart_count = std::hint::black_box(
+                    browser.visible(&rows, "map:ch ping:<120 nonfull be"),
+                )
+                .len();
+            }
+            let smart_avg = t_smart.elapsed() / 100;
             // Restore unfiltered swap check
             browser.order = 0;
             browser.criteria[2].clear();
@@ -299,7 +319,7 @@ mod tests {
                 std::mem::swap(&mut rows, &mut book.parked);
             }
             println!(
-                "{list:?}: {n} indexed rows. Cold disk+index {load:?}. Filter+sort ({count} hits) {filter_sort_avg:?}/pass. Cached hit {cached_avg:?}/pass. Unfiltered {:?}",
+                "{list:?}: {n} indexed rows. Cold disk+index {load:?}. Filter+sort ({count} hits) {filter_sort_avg:?}/pass. Smart+tag ({smart_count} hits) {smart_avg:?}/pass. Cached hit {cached_avg:?}/pass. Unfiltered {:?}",
                 timer.elapsed() / 1000
             );
         }

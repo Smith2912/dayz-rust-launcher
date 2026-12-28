@@ -3,7 +3,10 @@ use super::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE},
+    UI::WindowsAndMessaging::{
+        FlashWindowEx, SetForegroundWindow, ShowWindow, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
+        SW_HIDE, SW_RESTORE,
+    },
 };
 pub(super) struct Desktop {
     hwnd: Option<isize>,
@@ -16,6 +19,31 @@ impl Desktop {
             _ => None,
         });
         Self { hwnd, tray: None }
+    }
+    pub fn alert_slot_open(&self, focus: bool) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        unsafe {
+            let _ = MessageBeep(0x0000_0040);
+        }
+        if let Some(handle) = self.hwnd {
+            let info = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd: HWND(handle),
+                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                uCount: 5,
+                dwTimeout: 0,
+            };
+            unsafe {
+                let _ = FlashWindowEx(&info);
+                if focus {
+                    let _ = ShowWindow(HWND(handle), SW_RESTORE);
+                    let _ = SetForegroundWindow(HWND(handle));
+                }
+            }
+        }
     }
     pub fn minimize(&mut self, ctx: &egui::Context, to_tray: bool) {
         if let (true, Some(handle)) = (to_tray, self.hwnd) {

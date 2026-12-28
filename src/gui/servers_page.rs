@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ServerRow {
     pub ip: String,
     pub port: u32,
@@ -216,6 +216,7 @@ pub fn tabs(ui: &egui::Ui, app: &mut LauncherApp) {
 fn panel(ui: &egui::Ui, r: Rect, color: Color32) {
     ui.painter().rect_filled(r, 0., color);
 }
+#[allow(clippy::too_many_arguments)]
 fn row(
     ui: &mut egui::Ui,
     s: &mut ServerRow,
@@ -223,6 +224,12 @@ fn row(
     app_selected: &mut Option<usize>,
     open: &mut bool,
     icons: &Icons,
+    friends: &super::friends::FriendsRadar,
+    intel: &mut super::intel::ServerIntel,
+    watcher: &super::watcher::SlotWatcher,
+    watch_auto_join: &mut bool,
+    watch_action: &mut Option<(ServerRow, bool)>,
+    note_changed: &mut bool,
     buf: &mut String,
 ) -> (bool, bool) {
     use std::fmt::Write;
@@ -277,8 +284,45 @@ fn row(
     if res.hovered() {
         res.clone().on_hover_text(label);
     }
+    let name_max_w = (end - 941.).max(40.);
+    let friend_names = friends.friends_for(s);
+    let mut name_clip_w = name_max_w;
+    if !friend_names.is_empty() {
+        let badge_text = if friend_names.len() == 1 {
+            let one = &friend_names[0];
+            if one.chars().count() > 14 {
+                format!("{}…", one.chars().take(13).collect::<String>())
+            } else {
+                one.clone()
+            }
+        } else {
+            format!("{} friends", friend_names.len())
+        };
+        let badge_w = (badge_text.chars().count() as f32 * 7.2 + 16.).clamp(48., 124.);
+        if name_max_w > badge_w + 48. {
+            let pill = rect(402. + name_max_w - badge_w, c - 10., badge_w, 20.);
+            ui.painter()
+                .rect_filled(pill, 4., Color32::from_rgb(0x11, 0x3A, 0x29));
+            ui.painter().rect_stroke(
+                pill.shrink(0.5),
+                4.,
+                Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0xD0, 0x84)),
+            );
+            ui.painter().display_text(
+                pill.center() - vec2(0., 0.5),
+                Align2::CENTER_CENTER,
+                &badge_text,
+                FontId::proportional(11.5),
+                Color32::from_rgb(0x88, 0xFF, 0xCC),
+            );
+            let tip = format!("Playing now: {}", friend_names.join(", "));
+            ui.interact(pill, ui.id().with(("friend-pill", i)), Sense::hover())
+                .on_hover_text(tip);
+            name_clip_w = name_max_w - badge_w - 8.;
+        }
+    }
     ui.painter()
-        .with_clip_rect(rect(402., r.top(), (end - 941.).max(40.), 42.))
+        .with_clip_rect(rect(402., r.top(), name_clip_w, 42.))
         .display_text(
             pos2(406., c - 1.),
             Align2::LEFT_CENTER,
@@ -341,10 +385,20 @@ fn row(
             ),
             Color32::from_gray(51),
         );
-        panel(
+        let intel_box = rect(700., detail.top() + 20., (end - 705.).max(220.), 225.);
+        panel(ui, intel_box, Color32::from_gray(26));
+        border(ui, intel_box, LINE);
+        draw_intel_card(
             ui,
-            rect(700., detail.top() + 20., end - 705., 225.),
-            Color32::from_gray(26),
+            s,
+            i,
+            intel_box,
+            friend_names,
+            intel,
+            watcher,
+            watch_auto_join,
+            watch_action,
+            note_changed,
         );
         let y = detail.top() + 32.;
         text(ui, 416., y, "Mods:", 14., MUTED);
@@ -366,6 +420,233 @@ fn row(
         details(ui, s, 456., y + 40., false);
     }
     (toggled, join || res.double_clicked())
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_intel_card(
+    ui: &mut egui::Ui,
+    s: &ServerRow,
+    i: usize,
+    box_r: Rect,
+    friend_names: &[String],
+    intel: &mut super::intel::ServerIntel,
+    watcher: &super::watcher::SlotWatcher,
+    watch_auto_join: &mut bool,
+    watch_action: &mut Option<(ServerRow, bool)>,
+    note_changed: &mut bool,
+) {
+    let bx = box_r.left();
+    let by = box_r.top();
+    let bw = box_r.width();
+    let key = super::intel::key_for(s);
+    let samples = key.map(|k| intel.history(k)).unwrap_or(&[]);
+
+    text(ui, bx + 10., by + 14., "Population History", 13., RED_HOVER);
+    let stats_text = if !samples.is_empty() {
+        let peak = samples.iter().map(|p| p.players).max().unwrap_or(0);
+        let cap = samples.last().map(|p| p.max_players).unwrap_or(0);
+        format!("Peak {peak}/{cap} · {} samples", samples.len())
+    } else {
+        "No history yet".to_owned()
+    };
+    ui.painter().display_text(
+        pos2(bx + bw - 10., by + 14.),
+        Align2::RIGHT_CENTER,
+        &stats_text,
+        FontId::proportional(11.5),
+        MUTED,
+    );
+
+    let chart = rect(bx + 10., by + 28., bw - 20., 68.);
+    ui.painter().rect_filled(chart, 0., Color32::from_gray(16));
+    border(ui, chart, LINE);
+    let mid_y = chart.center().y;
+    ui.painter().hline(
+        chart.x_range(),
+        mid_y,
+        Stroke::new(1.0_f32, Color32::from_gray(38)),
+    );
+    if samples.len() >= 2 {
+        let max_cap = samples
+            .iter()
+            .map(|p| p.max_players)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let inner = chart.shrink2(vec2(6., 8.));
+        let n = samples.len();
+        let pt = |idx: usize| {
+            let t = idx as f32 / (n - 1) as f32;
+            let frac = (samples[idx].players as f32 / max_cap).clamp(0., 1.);
+            pos2(
+                inner.left() + t * inner.width(),
+                inner.bottom() - frac * inner.height(),
+            )
+        };
+        let pts: Vec<egui::Pos2> = (0..n).map(pt).collect();
+        let mut fill_pts = Vec::with_capacity(pts.len() + 2);
+        fill_pts.push(pos2(inner.left(), chart.bottom() - 1.));
+        fill_pts.extend_from_slice(&pts);
+        fill_pts.push(pos2(inner.right(), chart.bottom() - 1.));
+        ui.painter().add(egui::Shape::convex_polygon(
+            fill_pts,
+            Color32::from_rgba_unmultiplied(178, 0, 0, 48),
+            Stroke::NONE,
+        ));
+        ui.painter()
+            .add(egui::Shape::line(pts.clone(), Stroke::new(1.8_f32, RED_HOVER)));
+        if let Some(&last) = pts.last() {
+            ui.painter().circle_filled(last, 3.0, WHITE);
+            ui.painter()
+                .circle_stroke(last, 3.0, Stroke::new(1.4_f32, RED_HOVER));
+        }
+        let resp = ui.interact(chart, ui.id().with(("spark", i)), Sense::hover());
+        if resp.hovered() {
+            if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                let frac = ((pos.x - inner.left()) / inner.width().max(1.)).clamp(0., 1.);
+                let idx = (frac * (n - 1) as f32).round() as usize;
+                let sample = samples[idx];
+                let sp = pts[idx];
+                ui.painter().vline(
+                    sp.x,
+                    chart.y_range(),
+                    Stroke::new(1.0_f32, Color32::from_gray(110)),
+                );
+                ui.painter().circle_filled(sp, 3.5, WHITE);
+                let age_mins = super::intel::now_unix_mins().saturating_sub(sample.unix_mins);
+                let age = if age_mins < 60 {
+                    format!("{age_mins}m ago")
+                } else if age_mins < 1440 {
+                    format!("{}h ago", age_mins / 60)
+                } else {
+                    format!("{}d ago", age_mins / 1440)
+                };
+                resp.on_hover_text(format!(
+                    "{age} · {} / {} players",
+                    sample.players, sample.max_players
+                ));
+            }
+        }
+    } else if samples.len() == 1 {
+        let s0 = samples[0];
+        let frac = (s0.players as f32 / s0.max_players.max(1) as f32).clamp(0., 1.);
+        let cy = chart.bottom() - 8. - frac * (chart.height() - 16.);
+        let p = pos2(chart.center().x, cy);
+        ui.painter().circle_filled(p, 3.5, WHITE);
+        ui.painter()
+            .circle_stroke(p, 3.5, Stroke::new(1.5_f32, RED_HOVER));
+        ui.painter().display_text(
+            pos2(chart.center().x, chart.bottom() - 14.),
+            Align2::CENTER_CENTER,
+            format!("1 sample recorded ({}/{})", s0.players, s0.max_players),
+            FontId::proportional(11.5),
+            MUTED,
+        );
+    } else {
+        ui.painter().display_text(
+            chart.center(),
+            Align2::CENTER_CENTER,
+            "Populates automatically as you refresh servers",
+            FontId::proportional(12.),
+            MUTED,
+        );
+    }
+
+    text(ui, bx + 10., by + 109., "Personal Note", 13., TEXT);
+    if !friend_names.is_empty() {
+        let fline = format!("Friends: {}", friend_names.join(", "));
+        ui.painter()
+            .with_clip_rect(rect(bx + 108., by + 98., (bw - 118.).max(20.), 22.))
+            .display_text(
+                pos2(bx + bw - 10., by + 109.),
+                Align2::RIGHT_CENTER,
+                &fline,
+                FontId::proportional(12.),
+                Color32::from_rgb(0x88, 0xFF, 0xCC),
+            );
+    }
+    let mut note_buf = key.map(|k| intel.note(k).to_owned()).unwrap_or_default();
+    let note_resp = input(
+        ui,
+        rect(bx + 10., by + 123., bw - 20., 28.),
+        &mut note_buf,
+        "Add a private note (wipe day, base grid, rules…)",
+        ("server-note", i),
+    );
+    if note_resp.changed() {
+        if let Some(k) = key {
+            intel.set_note(k, note_buf);
+            *note_changed = true;
+        }
+    }
+
+    let watching_this = watcher.is_watching(s);
+    let btn_label = if watching_this {
+        "Stop watching"
+    } else {
+        "Watch for open slot"
+    };
+    if button(ui, rect(bx + 10., by + 162., 154., 28.), btn_label, watching_this) {
+        *watch_action = Some((s.clone(), !watching_this));
+    }
+    let mut auto = if watching_this {
+        watcher.target.as_ref().is_some_and(|t| t.auto_join)
+    } else {
+        *watch_auto_join
+    };
+    let toggle_auto = if bw >= 355. {
+        check(
+            ui,
+            bx + 174.,
+            by + 176.,
+            "Auto-Join when open",
+            &mut auto,
+            ("watch-auto", i),
+        )
+    } else {
+        check(
+            ui,
+            bx + 10.,
+            by + 204.,
+            "Auto-Join when open",
+            &mut auto,
+            ("watch-auto", i),
+        )
+    };
+    if toggle_auto {
+        *watch_auto_join = auto;
+    }
+    if bw >= 355. {
+        let status_line = if watching_this {
+            match watcher.target.as_ref().map(|t| &t.state) {
+                Some(super::watcher::WatchState::SlotOpened {
+                    players,
+                    max_players,
+                }) => (
+                    format!("Slot open! {players} / {max_players}"),
+                    Color32::from_rgb(0x00, 0xFF, 0xAA),
+                ),
+                _ => {
+                    let t = watcher.target.as_ref().unwrap();
+                    let counts = match t.last_players {
+                        Some((p, m)) => format!("{p} / {m}"),
+                        None => "checking…".to_owned(),
+                    };
+                    let ago = t
+                        .last_reply
+                        .or(t.last_probe)
+                        .map(|inst| format!(" · checked {}s ago", inst.elapsed().as_secs()))
+                        .unwrap_or_default();
+                    (format!("Watching: {counts}{ago}"), TEXT)
+                }
+            }
+        } else {
+            (
+                "Opt-in · polls this server every 3s · chime + taskbar flash".to_owned(),
+                MUTED,
+            )
+        };
+        text(ui, bx + 10., by + 206., status_line.0, 12., status_line.1);
+    }
 }
 fn details(ui: &egui::Ui, s: &ServerRow, x: f32, y: f32, full: bool) {
     let tag = |k: &str| {
@@ -1304,6 +1585,22 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
             app.review.confirm = false;
             return;
         }
+        if !loading {
+            let watching = app.watcher.is_watching(&s);
+            if button(
+                ui,
+                rect(r.right() - 390., bottom - 46., 116., 35.),
+                if watching { "Stop watch" } else { "Watch slot" },
+                watching,
+            ) {
+                if watching {
+                    app.watcher.stop();
+                } else if let Err(e) = app.watcher.start(s.clone(), app.watch_auto_join) {
+                    app.fail(e);
+                }
+                return;
+            }
+        }
         if !loading
             && button(
                 ui,
@@ -1441,7 +1738,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         ui,
         rect(238., 123., right - 505., 35.),
         &mut app.search,
-        "Search servers (Ctrl+F)",
+        "Search servers or tags: map:sakhal ping:<80 1pp modded friend (Ctrl+F)",
     );
     let toggle = rect(right - 267., 123., 60., 34.);
     if button(ui, toggle, "Filters", true) {
@@ -1460,7 +1757,15 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     let visible_len = app
         .browser
-        .visible_cached(&app.servers, &app.search, app.tab)
+        .visible_cached_with(
+            &app.servers,
+            &app.search,
+            app.tab,
+            browser::SearchContext {
+                friends: Some(&app.friends),
+                intel: Some(&app.intel),
+            },
+        )
         .len();
     text(ui, right - 200., 140., "Servers:", 14., MUTED);
     text(
@@ -1510,10 +1815,18 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     let mut join = None;
     let mut fav_changed = false;
+    let mut note_changed = false;
+    let mut watch_action: Option<(ServerRow, bool)> = None;
     let visible = {
-        let _ = app
-            .browser
-            .visible_cached(&app.servers, &app.search, app.tab);
+        let _ = app.browser.visible_cached_with(
+            &app.servers,
+            &app.search,
+            app.tab,
+            browser::SearchContext {
+                friends: Some(&app.friends),
+                intel: Some(&app.intel),
+            },
+        );
         app.browser.take_cached_visible()
     };
     let mut scratch = String::with_capacity(32);
@@ -1584,6 +1897,12 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut app.selected,
                     &mut app.browser.mods,
                     &app.icons,
+                    &app.friends,
+                    &mut app.intel,
+                    &app.watcher,
+                    &mut app.watch_auto_join,
+                    &mut watch_action,
+                    &mut note_changed,
                     &mut scratch,
                 );
                 if toggled {
@@ -1601,6 +1920,20 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
             }
         });
     app.browser.restore_cached_visible(visible);
+    if note_changed {
+        app.browser.bump_rev();
+    }
+    if let Some((target_row, start)) = watch_action {
+        if start {
+            if let Err(e) = app.watcher.start(target_row, app.watch_auto_join) {
+                app.fail(e);
+            }
+        } else {
+            app.watcher.stop();
+        }
+    } else if app.watcher.target.is_some() {
+        app.watcher.set_auto_join(app.watch_auto_join);
+    }
     if fav_changed {
         app.browser.rebuild_fav_set();
         app.save_session();
@@ -1643,7 +1976,13 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         match app.tab {
             list if list.public() && !app.servers.is_empty() => "Last named results from Steam",
             ServerList::Lan => "Saved private addresses only",
-            ServerList::Friends if app.servers.is_empty() => "Steam friend discovery unavailable",
+            ServerList::Friends if app.servers.is_empty() => {
+                if app.steam.client.is_some() {
+                    "No friends currently playing on a DayZ server."
+                } else {
+                    "Steam friend discovery unavailable"
+                }
+            }
             ServerList::Recent => "Recent launches and Steam history",
             _ => "",
         }

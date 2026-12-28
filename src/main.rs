@@ -5,12 +5,14 @@
 //! CLI parity first; the WPF GUI gets an egui port on top of this same core.
 
 mod bincache;
+mod diagnostics;
 mod executor;
 mod gui;
 mod locator;
 mod integrity;
 mod perf;
 mod preflight;
+mod protocol;
 mod news;
 mod params;
 mod presets;

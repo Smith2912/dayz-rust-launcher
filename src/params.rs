@@ -21,36 +21,52 @@ pub struct CommandParameters {
     pub no_launcher: bool,                    // -nolauncher
     pub dev_mode: bool,                       // -devmode
     pub use_battl_eye: bool,                  // -useBE
+    pub connect_uri: Option<crate::protocol::ConnectUri>, // dayz://connect/...
+    pub invalid_connect_uri: bool,
     pub non_launcher_parameters: Vec<String>, // what gets handed to DayZ_x64.exe
 }
 
 impl CommandParameters {
     pub fn parse(parameters: &[String]) -> Self {
         let has = |p: &str| parameters.iter().any(|a| a.eq_ignore_ascii_case(p));
+        let mut connect_uri = None;
+        let mut invalid_connect_uri = false;
 
         // ExtractNonLauncherCommandLine: keep args that don't end with '=' and aren't
         // launcher params, and don't start with a launcher param that ends with '='.
-        let kept: Vec<String> = parameters
-            .iter()
-            .filter(|a| {
-                !a.trim().is_empty()
-                    && !(a.ends_with('=')
-                        || LAUNCHER_PARAMS.iter().any(|lp| a.eq_ignore_ascii_case(lp)))
-                    && !LAUNCHER_PARAMS.iter().any(|lp| {
-                        lp.ends_with('=')
-                            && a.to_ascii_lowercase().starts_with(&lp.to_ascii_lowercase())
-                    })
-            })
-            .map(|a| {
-                if a.starts_with('+') {
-                    a.clone()
-                } else {
-                    urlencoding::decode(a)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| a.clone())
+        // Intercept any dayz:// URI before it can reach DayZ_x64.exe.
+        let mut kept = Vec::new();
+        for a in parameters {
+            if a.trim().is_empty() {
+                continue;
+            }
+            if crate::protocol::is_dayz_uri(a) {
+                if connect_uri.is_none() && !invalid_connect_uri {
+                    match crate::protocol::parse_connect_uri(a) {
+                        Some(uri) => connect_uri = Some(uri),
+                        None => invalid_connect_uri = true,
+                    }
                 }
-            })
-            .collect();
+                continue;
+            }
+            if a.ends_with('=')
+                || LAUNCHER_PARAMS.iter().any(|lp| a.eq_ignore_ascii_case(lp))
+                || LAUNCHER_PARAMS.iter().any(|lp| {
+                    lp.ends_with('=')
+                        && a.to_ascii_lowercase().starts_with(&lp.to_ascii_lowercase())
+                })
+            {
+                continue;
+            }
+            let decoded = if a.starts_with('+') {
+                a.clone()
+            } else {
+                urlencoding::decode(a)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| a.clone())
+            };
+            kept.push(decoded);
+        }
 
         Self {
             disable_hw_acceleration: has("-nohwa"),
@@ -58,6 +74,8 @@ impl CommandParameters {
             no_launcher: has("-nolauncher"),
             dev_mode: has("-devmode"),
             use_battl_eye: has("-useBE"),
+            connect_uri,
+            invalid_connect_uri,
             non_launcher_parameters: kept,
         }
     }
@@ -96,6 +114,34 @@ mod tests {
     fn server_param_detection() {
         assert!(parameters_contains_server(&split("-server -port=2302")));
         assert!(!parameters_contains_server(&split("-mod=foo")));
+    }
+
+    #[test]
+    fn intercepts_dayz_uri_and_never_forwards_to_game() {
+        let args: Vec<String> = [
+            "dayz://connect/192.0.2.50:2302/27016",
+            "-name=Scout",
+            "dayz://connect/evil?password=123",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p = CommandParameters::parse(&args);
+        assert_eq!(
+            p.connect_uri,
+            Some(crate::protocol::ConnectUri {
+                ip: "192.0.2.50".into(),
+                port: 2302,
+                query_port: Some(27016),
+            })
+        );
+        assert!(!p.invalid_connect_uri);
+        assert_eq!(p.non_launcher_parameters, ["-name=Scout"]);
+
+        let bad = CommandParameters::parse(&["dayz://connect/0.0.0.0:2302".into()]);
+        assert!(bad.connect_uri.is_none());
+        assert!(bad.invalid_connect_uri);
+        assert!(bad.non_launcher_parameters.is_empty());
     }
 }
 

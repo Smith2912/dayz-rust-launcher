@@ -65,6 +65,8 @@ pub struct Views {
     pub auto_subscribe: bool,
     pub perf_hud: bool,
     pub refresh_speed: NetworkSpeed,
+    pub protocol_status: Option<crate::protocol::RegistrationStatus>,
+    pub protocol_error: Option<String>,
     pub options_menu: bool,
     pub mods_options: bool,
     pub more: bool,
@@ -239,15 +241,162 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
         }
     }
     if app.views.show_log {
+        let mut analyze_now = false;
         egui::Window::new("Launcher log")
             .open(&mut app.views.show_log)
             .show(ui.ctx(), |ui| {
+                if ui.button("Analyze Last Crash / Kick").clicked() {
+                    analyze_now = true;
+                }
+                ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for line in &app.log {
                         ui.monospace(line);
                     }
                 });
             });
+        if analyze_now {
+            app.run_diagnostics(None, false);
+        }
+    }
+    if let Some(diag) = app.diagnosis.clone() {
+        let mut close = false;
+        let mut repair_id = None;
+        let mut open_dir = None;
+        egui::Area::new(egui::Id::new("diagnostic-modal"))
+            .fixed_pos(pos2(0., 0.))
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                let (screen, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+                shade(ui, screen, 185);
+                let box_w = 640.0_f32.min((w - 40.).max(360.));
+                let box_h = 370.0_f32.min((h - 60.).max(260.));
+                let r = Rect::from_center_size(screen.center(), vec2(box_w, box_h));
+                let x = r.left();
+                let y = r.top();
+                ui.painter().rect_filled(r, 0., Color32::from_gray(17));
+                let accent = match diag.severity {
+                    crate::diagnostics::Severity::Error => RED_HOVER,
+                    crate::diagnostics::Severity::Warning => Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                    crate::diagnostics::Severity::Info => Color32::from_rgb(0x00, 0xD0, 0x84),
+                };
+                border(ui, r, accent);
+                ui.painter()
+                    .rect_filled(rect(x, y, box_w, 38.), 0., Color32::from_gray(28));
+                ui.painter().rect_filled(rect(x, y, 4., 38.), 0., accent);
+                text(ui, x + 16., y + 19., &diag.title, 16., WHITE);
+                if hit(ui, rect(r.right() - 36., y, 36., 38.), "diag-close").clicked() {
+                    close = true;
+                }
+                for dir in [-1., 1.] {
+                    let c = pos2(r.right() - 18., y + 19.);
+                    ui.painter().line_segment(
+                        [c + vec2(-5., -5. * dir), c + vec2(5., 5. * dir)],
+                        Stroke::new(2.0_f32, WHITE),
+                    );
+                }
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = box_w - 32.;
+                job.append(
+                    &diag.summary,
+                    0.,
+                    egui::text::TextFormat {
+                        font_id: FontId::proportional(14.),
+                        color: TEXT,
+                        line_height: Some(18.),
+                        ..Default::default()
+                    },
+                );
+                let galley = ui.painter().layout_job(job);
+                let summary_h = galley.size().y;
+                ui.painter().galley(pos2(x + 16., y + 52.), galley, TEXT);
+                let mut cy = y + 52. + summary_h + 12.;
+                if let Some(m) = &diag.culprit_mod {
+                    let badge_r = rect(x + 16., cy, box_w - 32., 28.);
+                    ui.painter()
+                        .rect_filled(badge_r, 0., Color32::from_rgb(0x36, 0x10, 0x10));
+                    border(ui, badge_r, RED);
+                    let label = match m.steam_id {
+                        Some(id) => format!("Likely mod: {} (Workshop {id})", m.name),
+                        None => format!("Likely mod: {}", m.name),
+                    };
+                    text(ui, x + 26., badge_r.center().y, label, 13.5, WHITE);
+                    cy += 38.;
+                }
+                let log_h = (r.bottom() - 62. - cy).max(70.);
+                let log_r = rect(x + 16., cy, box_w - 32., log_h);
+                ui.painter().rect_filled(log_r, 0., Color32::from_gray(10));
+                border(ui, log_r, LINE);
+                let mut log_ui = ui.child_ui_with_id_source(
+                    log_r.shrink(8.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    "diag-details",
+                );
+                egui::ScrollArea::vertical()
+                    .id_source("diag-details-scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut log_ui, |ui| {
+                        if diag.details.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No matching error lines found.")
+                                    .color(MUTED)
+                                    .size(13.),
+                            );
+                        } else {
+                            for line in &diag.details {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .color(TEXT)
+                                            .size(11.5),
+                                    )
+                                    .wrap(true),
+                                );
+                            }
+                        }
+                    });
+                let by = r.bottom() - 48.;
+                let mut bx = x + 16.;
+                if let Some(id) = diag.culprit_mod.as_ref().and_then(|m| m.steam_id) {
+                    if button(ui, rect(bx, by, 178., 34.), "Verify & Repair Mod", true) {
+                        repair_id = Some(id);
+                    }
+                    bx += 188.;
+                }
+                if let Some(dir) = diag.logs_dir.clone() {
+                    if button(ui, rect(bx, by, 142., 34.), "Open Crash Logs", false) {
+                        open_dir = Some(dir);
+                    }
+                    bx += 152.;
+                }
+                if button(ui, rect(bx, by, 126., 34.), "Copy Summary", false) {
+                    ui.ctx().output_mut(|o| o.copied_text = diag.plain_summary());
+                }
+                if button(ui, rect(r.right() - 108., by, 92., 34.), "Dismiss", false)
+                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    close = true;
+                }
+            });
+        if let Some(dir) = open_dir {
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+        if let Some(id) = repair_id {
+            match app.steam.download(id) {
+                Ok(()) => {
+                    app.push_log(format!("Requested Steam repair/download for Workshop item {id}."));
+                    close = true;
+                }
+                Err(e) => {
+                    app.fail(e);
+                }
+            }
+        }
+        if close {
+            app.diagnosis = None;
+        }
     }
 }
 pub fn battleye(ui: &mut egui::Ui, app: &mut LauncherApp) {
@@ -283,6 +432,15 @@ pub fn battleye(ui: &mut egui::Ui, app: &mut LauncherApp) {
         "https://www.battleye.com/support/",
     );
     text(ui, 256., 308., "BattlEye Log Messages", 16., RED_HOVER);
+    let right = ui.max_rect().right();
+    if button(
+        ui,
+        rect((right - 220.).max(450.), 294., 200., 28.),
+        "Analyze Last Crash / Kick",
+        false,
+    ) {
+        app.run_diagnostics(None, false);
+    }
     let mut y = 347.;
     for msg in app
         .log
@@ -519,92 +677,157 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
         }
         mods_page::local_dialog(ui, app);
     } else {
-        text(ui, 256., 144., "Configuration", 16., RED_HOVER);
-        for (y, s) in [
-            (198., "Language:"),
-            (278., "Action after game start:"),
-            (316., "Default page:"),
-        ] {
-            text(ui, 256., y, s, 14., WHITE);
+        if v.protocol_status.is_none() {
+            v.protocol_status = Some(crate::protocol::status());
         }
-        combo(
-            ui,
-            rect(413., 185., 200., 28.),
-            "language",
-            &["English (United States) (English)"],
-            &mut 0,
-        );
-        combo(
-            ui,
-            rect(413., 265., 300., 28.),
-            "after",
-            &["Do nothing", "Minimize Launcher", "Close Launcher"],
-            &mut v.after_start,
-        );
-        combo(
-            ui,
-            rect(413., 303., 200., 28.),
-            "default",
-            &["News", "Parameters", "Mods", "BattlEye", "DLC", "Servers"],
-            &mut v.default_page,
-        );
-        text(ui, 256., 412., "Compatibility", 16., RED_HOVER);
-        text(ui, 256., 565., "One-click join", 16., RED_HOVER);
-        check(
-            ui,
-            258.,
-            605.,
-            "Automatically subscribe to missing Steam Workshop mods when joining a server",
-            &mut v.auto_subscribe,
-            "auto-subscribe",
-        );
-        text(
-            ui,
-            258.,
-            637.,
-            "Applies to all servers. Recovered lists still require review.",
-            14.,
-            MUTED,
-        );
-        text(ui, 256., 678., "Performance & Network", 16., RED_HOVER);
-        text(ui, 256., 716., "Server refresh speed:", 14., WHITE);
-        let mut speed_idx = v.refresh_speed.index();
-        combo(
-            ui,
-            rect(413., 703., 200., 28.),
-            "refresh-speed",
-            &["Safe (router-friendly)", "Fast (adaptive)", "Ludicrous (max UDP)"],
-            &mut speed_idx,
-        );
-        v.refresh_speed = NetworkSpeed::from_index(speed_idx);
-        check(
-            ui,
-            636.,
-            716.,
-            "Show performance HUD (Ctrl+Shift+P)",
-            &mut v.perf_hud,
-            "perf-hud",
-        );
-        for (idx, (y, label)) in [
-            (239., "Minimize Launcher to tray"),
-            (357., "Use Steam client instead of the web browser"),
-            (469., "Disable Launcher's UI hardware acceleration"),
-            (511., "Use an old system dialog for the folder selection"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = match idx {
-                0 => &mut v.tray,
-                1 => &mut v.steam_links,
-                2 => &mut v.software,
-                _ => &mut v.classic,
-            };
-            check(ui, 258., y, label, selected, idx);
-            if idx == 2 && *selected {
-                text(ui, 620., y, "Applies on restart", 14., MUTED);
-            }
-        }
+        egui::ScrollArea::vertical()
+            .id_source("launcher-options")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (canvas, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 672.), Sense::hover());
+                let oy = canvas.top() - 120.;
+                text(ui, 256., 144. + oy, "Configuration", 16., RED_HOVER);
+                for (y, s) in [
+                    (198., "Language:"),
+                    (278., "Action after game start:"),
+                    (316., "Default page:"),
+                ] {
+                    text(ui, 256., y + oy, s, 14., WHITE);
+                }
+                combo(
+                    ui,
+                    rect(413., 185. + oy, 200., 28.),
+                    "language",
+                    &["English (United States) (English)"],
+                    &mut 0,
+                );
+                combo(
+                    ui,
+                    rect(413., 265. + oy, 300., 28.),
+                    "after",
+                    &["Do nothing", "Minimize Launcher", "Close Launcher"],
+                    &mut v.after_start,
+                );
+                combo(
+                    ui,
+                    rect(413., 303. + oy, 200., 28.),
+                    "default",
+                    &["News", "Parameters", "Mods", "BattlEye", "DLC", "Servers"],
+                    &mut v.default_page,
+                );
+                text(ui, 256., 412. + oy, "Compatibility", 16., RED_HOVER);
+                text(ui, 256., 548. + oy, "One-click join", 16., RED_HOVER);
+                check(
+                    ui,
+                    258.,
+                    580. + oy,
+                    "Automatically subscribe to missing Steam Workshop mods when joining a server",
+                    &mut v.auto_subscribe,
+                    "auto-subscribe",
+                );
+                text(
+                    ui,
+                    258.,
+                    604. + oy,
+                    "Applies to all servers. Recovered lists still require review.",
+                    14.,
+                    MUTED,
+                );
+                text(ui, 256., 636. + oy, "Performance & Network", 16., RED_HOVER);
+                text(ui, 256., 668. + oy, "Server refresh speed:", 14., WHITE);
+                let mut speed_idx = v.refresh_speed.index();
+                combo(
+                    ui,
+                    rect(413., 654. + oy, 200., 28.),
+                    "refresh-speed",
+                    &[
+                        "Safe (router-friendly)",
+                        "Fast (adaptive)",
+                        "Ludicrous (max UDP)",
+                    ],
+                    &mut speed_idx,
+                );
+                v.refresh_speed = NetworkSpeed::from_index(speed_idx);
+                check(
+                    ui,
+                    636.,
+                    668. + oy,
+                    "Show performance HUD (Ctrl+Shift+P)",
+                    &mut v.perf_hud,
+                    "perf-hud",
+                );
+                text(ui, 256., 708. + oy, "Desktop Integration", 16., RED_HOVER);
+                let reg_current = matches!(
+                    v.protocol_status,
+                    Some(crate::protocol::RegistrationStatus::RegisteredCurrent)
+                );
+                let btn_label = if reg_current {
+                    "Unregister dayz:// links"
+                } else {
+                    "Register dayz:// join links"
+                };
+                if button(ui, rect(258., 728. + oy, 224., 28.), btn_label, !reg_current) {
+                    let res = if reg_current {
+                        crate::protocol::unregister()
+                    } else {
+                        crate::protocol::register()
+                    };
+                    match res {
+                        Ok(()) => {
+                            v.protocol_error = None;
+                            v.protocol_status = Some(crate::protocol::status());
+                        }
+                        Err(e) => {
+                            v.protocol_error = Some(e.to_string());
+                        }
+                    }
+                }
+                let (status_msg, status_col) = if let Some(err) = &v.protocol_error {
+                    (err.as_str(), RED_HOVER)
+                } else {
+                    match &v.protocol_status {
+                        Some(crate::protocol::RegistrationStatus::RegisteredCurrent) => (
+                            "Registered for current user (no admin required)",
+                            Color32::from_rgb(0x00, 0xE0, 0x90),
+                        ),
+                        Some(crate::protocol::RegistrationStatus::RegisteredOther(_)) => (
+                            "Registered to another executable",
+                            Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                        ),
+                        _ => ("Not registered · opt-in only", MUTED),
+                    }
+                };
+                text(ui, 496., 742. + oy, status_msg, 13.5, status_col);
+                text(
+                    ui,
+                    258.,
+                    770. + oy,
+                    "Opens dayz://connect/IP:PORT links directly in the launcher's Join Review.",
+                    13.5,
+                    MUTED,
+                );
+                for (idx, (y, label)) in [
+                    (239., "Minimize Launcher to tray"),
+                    (357., "Use Steam client instead of the web browser"),
+                    (469., "Disable Launcher's UI hardware acceleration"),
+                    (511., "Use an old system dialog for the folder selection"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let selected = match idx {
+                        0 => &mut v.tray,
+                        1 => &mut v.steam_links,
+                        2 => &mut v.software,
+                        _ => &mut v.classic,
+                    };
+                    check(ui, 258., y + oy, label, selected, idx);
+                    if idx == 2 && *selected {
+                        text(ui, 620., y + oy, "Applies on restart", 14., MUTED);
+                    }
+                }
+            });
     }
     if app.views.preferences() != before {
         if !app.safe_mode && !app.offline() {

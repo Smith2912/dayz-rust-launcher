@@ -504,6 +504,9 @@ impl LauncherApp {
         self.steam.responses.remove(&generation);
         self.steam.streams.retain(|_, g| *g != generation);
         if self.steam.generation == generation {
+            if self.tab == ServerList::Friends {
+                self.merge_friend_servers();
+            }
             self.steam.fetching = false;
             if !self.steam.live {
                 self.steam.notice = match self.tab {
@@ -514,7 +517,7 @@ impl LauncherApp {
                         "No verified official servers. Check Steam or retry.".into()
                     }
                     ServerList::Friends if self.servers.is_empty() => {
-                        "No friends currently playing on a server.".into()
+                        "No friends currently playing on a DayZ server.".into()
                     }
                     _ => format!("Steam: {status}. Showing available local entries."),
                 };
