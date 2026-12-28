@@ -91,10 +91,14 @@ pub fn import_ids(path: &Path) -> anyhow::Result<Vec<String>> {
 }
 fn parse_workshop_list(input: &str) -> anyhow::Result<Vec<String>> {
     use anyhow::{ensure, Context};
+    let clean = input.trim_start_matches('\u{feff}');
+    if crate::packcode::looks_like_pack_code(clean) {
+        let pack = crate::packcode::decode(clean)?;
+        return Ok(pack.ids.into_iter().map(|id| format!("steam:{id}")).collect());
+    }
     let mut ids = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for token in input
-        .trim_start_matches('\u{feff}')
+    for token in clean
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter(|s| !s.is_empty())
     {
@@ -320,5 +324,11 @@ mod tests {
             Some(AddonId::Local("C:\\x".into()))
         );
         assert!(AddonId::parse("nonsense").is_none());
+    }
+    #[test]
+    fn imports_pack_code_through_workshop_list_parser() {
+        let code = crate::packcode::encode(Some("Squad"), &[1559212036, 1565871491]).unwrap();
+        let ids = parse_workshop_list(&code).unwrap();
+        assert_eq!(ids, vec!["steam:1559212036", "steam:1565871491"]);
     }
 }

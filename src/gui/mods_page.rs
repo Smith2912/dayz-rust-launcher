@@ -299,6 +299,8 @@ pub(super) fn refresh(app: &mut LauncherApp) {
     }
     select_ids(&mut found, &current_ids(app));
     app.mod_list = found;
+    app.recompute_mod_graph();
+    app.trigger_mod_graph_scan();
 }
 
 fn split_name(label: &str) -> (&str, Option<u64>) {
@@ -507,11 +509,38 @@ pub(super) fn preset_menu(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32) {
                     app.views.delete_preset = None;
                 }
             }
+            if let Some(note) = &app.pack_code_notice {
+                text(ui, x + 2., area.bottom() - 108., note, 12., Color32::from_rgb(0x88, 0xFF, 0xCC));
+            }
+            if button(ui, rect(x, area.bottom() - 94., 315., 36.), "Copy Pack Code", false) {
+                copy_pack_code(ui, app);
+            }
             if button(ui, rect(x, area.bottom() - 53., 315., 36.), "Import", false) {
                 app.views.import_open = true;
             }
         });
     import_dialog(ui, app);
+}
+fn copy_pack_code(ui: &egui::Ui, app: &mut LauncherApp) {
+    let ids: Vec<u64> = app
+        .mod_list
+        .iter()
+        .filter(|m| m.enabled)
+        .filter_map(|m| m.steam_id)
+        .collect();
+    match crate::packcode::encode(app.active_preset.as_deref(), &ids) {
+        Ok(code) => {
+            let len = code.len();
+            ui.ctx().output_mut(|o| o.copied_text = code);
+            let msg = format!("Copied {}-mod code ({len} chars).", ids.len());
+            app.push_log(msg.clone());
+            app.pack_code_notice = Some(msg);
+        }
+        Err(e) => {
+            app.pack_code_notice = None;
+            app.fail(format!("Pack code failed: {e}"));
+        }
+    }
 }
 fn import_dialog(ui: &egui::Ui, app: &mut LauncherApp) {
     let mut open = app.views.import_open;
@@ -543,11 +572,49 @@ fn import_dialog(ui: &egui::Ui, app: &mut LauncherApp) {
                                 missing.len()
                             ));
                         }
+                        app.recompute_mod_graph();
                         app.save_session();
                     }
                     Err(e) => app.fail(format!("Import failed: {e}")),
                 }
             }
+            ui.separator();
+            ui.label("Or paste a shareable Pack Code (DZPACK1:…)");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.pack_code_input)
+                        .hint_text("DZPACK1:…")
+                        .desired_width(280.),
+                );
+                if ui.button("Import Pack Code").clicked() {
+                    match crate::packcode::decode(&app.pack_code_input) {
+                        Ok(pack) => {
+                            let ids: Vec<String> = pack
+                                .ids
+                                .iter()
+                                .map(|id| format!("steam:{id}"))
+                                .collect();
+                            let missing = select_ids(&mut app.mod_list, &ids);
+                            app.active_preset = None;
+                            app.pack_code_input.clear();
+                            app.views.import_open = false;
+                            app.preset_open = false;
+                            let label = pack
+                                .name
+                                .as_deref()
+                                .unwrap_or("Pack code");
+                            app.push_log(format!(
+                                "Imported {label}: {} mods ({} download required).",
+                                ids.len(),
+                                missing.len()
+                            ));
+                            app.recompute_mod_graph();
+                            app.save_session();
+                        }
+                        Err(e) => app.fail(format!("Invalid Pack Code: {e}")),
+                    }
+                }
+            });
         });
     app.views.import_open &= open;
 }
@@ -694,8 +761,52 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
     if hit(ui, more, "more").clicked() {
         app.views.more = !app.views.more;
     }
+    if r.width() >= 760. {
+        let issue_count = app.mod_graph_report.issues.len();
+        let dep_r = rect(x + 366., y + 6., 118., 28.);
+        let (dep_label, dot_col, dep_border) = if app.mod_graph_scanning
+            && app.mod_graph_report.scanned_mods == 0
+        {
+            ("Scanning…".to_owned(), MUTED, LINE)
+        } else if issue_count == 0 {
+            ("Deps OK".to_owned(), Color32::from_rgb(0x00, 0xD0, 0x84), LINE)
+        } else {
+            (
+                format!(
+                    "{issue_count} {}",
+                    if issue_count == 1 { "Issue" } else { "Issues" }
+                ),
+                Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                Color32::from_rgb(0xE0, 0xA8, 0x2E),
+            )
+        };
+        let dep_resp = hit(ui, dep_r, "deps-pill");
+        p.rect_filled(dep_r, 0., if dep_resp.hovered() { LINE } else { BLACK });
+        border(ui, dep_r, dep_border);
+        p.circle_filled(pos2(dep_r.left() + 14., dep_r.center().y), 4., dot_col);
+        p.display_text(
+            pos2(dep_r.left() + 26., dep_r.center().y - 0.5),
+            Align2::LEFT_CENTER,
+            &dep_label,
+            FontId::proportional(13.),
+            WHITE,
+        );
+        if dep_resp
+            .on_hover_text("Check mod dependencies, load order, and PBO prefix conflicts")
+            .clicked()
+        {
+            app.mod_graph_open = true;
+            if !app.offline() {
+                app.trigger_mod_graph_scan();
+            }
+        }
+        if button(ui, rect(x + 492., y + 6., 106., 28.), "Disk Cleaner", false) {
+            app.cleaner_open = true;
+            app.start_disk_cleaner_scan();
+        }
+    }
     if app.views.more {
-        let area = rect(x + 278., y + 40., 275., 158.);
+        let area = rect(x + 278., y + 40., 285., 266.);
         if let Some(idx) = menu_enabled(
             ui,
             "mods-menu",
@@ -705,6 +816,9 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 "Export list of mods to a file...",
                 "Import list of mods from a file...",
                 "Add watched folder...",
+                "Copy Pack Code (Discord)",
+                "Check Dependencies & Conflicts",
+                "Workshop Disk Cleaner...",
             ],
             &[],
         ) {
@@ -743,10 +857,21 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     app.preset_open = true;
                     app.views.import_open = true;
                 }
-                _ => {
+                3 => {
                     app.page = super::Page::Options;
                     app.views.mods_options = true;
                     app.local_open = true;
+                }
+                4 => copy_pack_code(ui, app),
+                5 => {
+                    app.mod_graph_open = true;
+                    if !app.offline() {
+                        app.trigger_mod_graph_scan();
+                    }
+                }
+                _ => {
+                    app.cleaner_open = true;
+                    app.start_disk_cleaner_scan();
                 }
             }
             app.views.more = false;
@@ -797,11 +922,16 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
     local_dialog(ui, app);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row(
     ui: &mut egui::Ui,
     m: &mut ModEntry,
     actions: &mut Option<String>,
     command: &mut Option<(usize, String, Option<u64>)>,
+    dl: Option<&super::downloads::ItemDownload>,
+    warnings: Option<&[String]>,
+    update_id: &mut Option<u64>,
+    toggled: &mut bool,
 ) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 41.), Sense::hover());
     if !ui.is_rect_visible(r) && !m.expanded {
@@ -889,9 +1019,91 @@ fn row(
             green,
         );
     }
+    let mut right_cursor = r.right() - 70.;
+    if let Some(d) = dl {
+        if d.downloading || d.pending {
+            let bar = rect(right_cursor - 144., c - 9., 140., 18.);
+            p.rect_filled(bar, 0., Color32::from_gray(24));
+            let frac = if d.total > 0 {
+                (d.downloaded as f32 / d.total as f32).clamp(0., 1.)
+            } else {
+                0.
+            };
+            if frac > 0. {
+                p.rect_filled(
+                    rect(bar.left(), bar.top(), bar.width() * frac, bar.height()),
+                    0.,
+                    RED,
+                );
+            }
+            border(ui, bar, LINE);
+            let label = if d.downloading && d.total > 0 {
+                if d.speed_bps >= 1024. {
+                    format!(
+                        "{:.0}% · {}",
+                        frac * 100.,
+                        super::downloads::format_speed(d.speed_bps)
+                    )
+                } else {
+                    format!("{:.0}%", frac * 100.)
+                }
+            } else if d.downloading {
+                "Downloading…".to_owned()
+            } else {
+                "Queued".to_owned()
+            };
+            p.display_text(
+                bar.center() - vec2(0., 0.5),
+                Align2::CENTER_CENTER,
+                &label,
+                FontId::proportional(11.),
+                WHITE,
+            );
+            right_cursor -= 152.;
+        } else if d.needs_update {
+            let upd = rect(right_cursor - 68., c - 11., 64., 22.);
+            let resp = hit(ui, upd, ("upd-mod", d.id));
+            p.rect_filled(
+                upd,
+                0.,
+                if resp.hovered() {
+                    Color32::from_rgb(0x9A, 0x62, 0x10)
+                } else {
+                    Color32::from_rgb(0x6E, 0x44, 0x0B)
+                },
+            );
+            border(ui, upd, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+            p.display_text(
+                upd.center() - vec2(0., 0.5),
+                Align2::CENTER_CENTER,
+                "Update",
+                FontId::proportional(11.5),
+                WHITE,
+            );
+            if resp.clicked() {
+                *update_id = Some(d.id);
+            }
+            right_cursor -= 76.;
+        }
+    }
+    if let Some(ws) = warnings.filter(|w| !w.is_empty()) {
+        let warn_r = rect(right_cursor - 24., c - 10., 20., 20.);
+        p.rect_filled(warn_r, 3., Color32::from_rgb(0x52, 0x2C, 0x08));
+        border(ui, warn_r, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+        p.display_text(
+            warn_r.center() - vec2(0., 0.5),
+            Align2::CENTER_CENTER,
+            "!",
+            FontId::proportional(13.),
+            Color32::from_rgb(0xFF, 0xD2, 0x6A),
+        );
+        ui.interact(warn_r, ui.id().with(("mod-warn", &m.path)), Sense::hover())
+            .on_hover_text(ws.join("\n"));
+    }
     chevron(ui, pos2(r.right() - 26., c), m.expanded, TEXT);
     if toggle.on_hover_text(&m.path).clicked() {
         m.enabled = !m.enabled;
+        *toggled = true;
     }
     if details.clicked() {
         *actions = None;
@@ -1117,10 +1329,41 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
 
     toolbar(ui, app);
 
+    if app.downloads.has_activity() {
+        let (banner, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(banner, 0., Color32::from_gray(18));
+        let frac = if app.downloads.total_bytes > 0 {
+            (app.downloads.total_downloaded as f32 / app.downloads.total_bytes as f32)
+                .clamp(0., 1.)
+        } else {
+            0.
+        };
+        if frac > 0. {
+            p.rect_filled(
+                rect(
+                    banner.left(),
+                    banner.bottom() - 3.,
+                    banner.width() * frac,
+                    3.,
+                ),
+                0.,
+                RED_HOVER,
+            );
+        }
+        let msg = app
+            .downloads
+            .footer_summary()
+            .unwrap_or_else(|| "Downloading Workshop mods…".to_owned());
+        text(ui, banner.left() + 18., banner.center().y - 1., msg, 13., TEXT);
+    }
+
     let query = app.mod_search.trim().to_lowercase();
     let mut bulk = None;
     let mut move_to = None;
     let mut command = None;
+    let mut toggled = false;
+    let mut update_id = None;
     ui.spacing_mut().scroll.floating = true;
     ui.spacing_mut().scroll.bar_width = 6.;
     ui.spacing_mut().scroll.floating_width = 6.;
@@ -1271,11 +1514,23 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                             }
                         }
                     }
+                    let dl = app.mod_list[idx]
+                        .steam_id
+                        .and_then(|id| app.downloads.get(id));
+                    let warnings = app
+                        .mod_graph_report
+                        .mod_warnings
+                        .get(&idx)
+                        .map(Vec::as_slice);
                     row(
                         ui,
                         &mut app.mod_list[idx],
                         &mut app.views.mod_actions,
                         &mut command,
+                        dl,
+                        warnings,
+                        &mut update_id,
+                        &mut toggled,
                     );
                 }
                 if skipped > 0. {
@@ -1290,7 +1545,14 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         if from < app.mod_list.len() && to < app.mod_list.len() {
             let item = app.mod_list.remove(from);
             app.mod_list.insert(to, item);
+            app.recompute_mod_graph();
             app.save_session();
+        }
+    }
+    if let Some(id) = update_id {
+        match app.steam.download(id) {
+            Ok(()) => app.push_log(format!("Steam update requested: {id}")),
+            Err(e) => app.fail(e),
         }
     }
     if let Some((idx, path, id)) = command {
@@ -1358,6 +1620,648 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         for i in items {
             app.mod_list[i].enabled = state;
         }
+        toggled = true;
+    }
+    if toggled {
+        app.recompute_mod_graph();
+    }
+    if app.mod_graph_open {
+        mod_graph_modal(ui.ctx(), app);
+    }
+    if app.cleaner_open {
+        disk_cleaner_modal(ui.ctx(), app);
+    }
+}
+
+fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
+    let screen = ctx.screen_rect();
+    let mut close = false;
+    let mut rescan = false;
+    let mut enable_idx = None;
+    let mut fix_all = false;
+    let mut fix_single: Option<(usize, usize)> = None;
+
+    egui::Area::new(egui::Id::new("mod-graph-modal"))
+        .fixed_pos(screen.min)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (bg, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            shade(ui, bg, 185);
+            let box_w = 740.0_f32.min((screen.width() - 40.).max(400.));
+            let box_h = 460.0_f32.min((screen.height() - 60.).max(300.));
+            let r = Rect::from_center_size(screen.center(), vec2(box_w, box_h));
+            let x = r.left();
+            let y = r.top();
+            ui.painter().rect_filled(r, 0., Color32::from_gray(17));
+            border(ui, r, if app.mod_graph_report.issues.is_empty() { LINE } else { Color32::from_rgb(0xE0, 0xA8, 0x2E) });
+            ui.painter()
+                .rect_filled(rect(x, y, box_w, 40.), 0., Color32::from_gray(28));
+            text(ui, x + 16., y + 20., "Mod Dependencies & PBO Conflicts", 16., WHITE);
+            let sub = if app.mod_graph_scanning {
+                "Scanning PBO headers…".to_owned()
+            } else {
+                format!(
+                    "Scanned {} mods · {} PBOs · {} issues",
+                    app.mod_graph_report.scanned_mods,
+                    app.mod_graph_report.scanned_pbos,
+                    app.mod_graph_report.issues.len()
+                )
+            };
+            ui.painter().display_text(
+                pos2(r.right() - 44., y + 20.),
+                Align2::RIGHT_CENTER,
+                &sub,
+                FontId::proportional(12.5),
+                MUTED,
+            );
+            if hit(ui, rect(r.right() - 36., y, 36., 40.), "mg-close").clicked() {
+                close = true;
+            }
+            for dir in [-1., 1.] {
+                let c = pos2(r.right() - 18., y + 20.);
+                ui.painter().line_segment(
+                    [c + vec2(-5., -5. * dir), c + vec2(5., 5. * dir)],
+                    Stroke::new(2.0_f32, WHITE),
+                );
+            }
+
+            let list_r = rect(x + 14., y + 52., box_w - 28., box_h - 114.);
+            ui.painter().rect_filled(list_r, 0., Color32::from_gray(11));
+            border(ui, list_r, LINE);
+            let mut inner = ui.child_ui_with_id_source(
+                list_r.shrink(8.),
+                egui::Layout::top_down(egui::Align::Min),
+                "mg-scroll",
+            );
+            egui::ScrollArea::vertical()
+                .id_source("mg-issues-list")
+                .auto_shrink([false, false])
+                .show(&mut inner, |ui| {
+                    if app.mod_graph_report.issues.is_empty() {
+                        ui.add_space(24.);
+                        ui.label(
+                            egui::RichText::new(if app.mod_graph_scanning {
+                                "Scanning installed mod PBO headers in the background…"
+                            } else {
+                                "No dependency or PBO conflicts found across your loaded mods."
+                            })
+                            .color(Color32::from_rgb(0x88, 0xFF, 0xCC))
+                            .size(14.),
+                        );
+                        return;
+                    }
+                    for (idx, issue) in app.mod_graph_report.issues.iter().enumerate() {
+                        let (row_r, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
+                        ui.painter().rect_filled(
+                            row_r.shrink2(vec2(0., 2.)),
+                            0.,
+                            Color32::from_gray(22),
+                        );
+                        match issue {
+                            crate::mod_graph::ModIssue::MissingDependency {
+                                mod_name,
+                                addon,
+                                provider,
+                                ..
+                            } => {
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y - 8.,
+                                    format!("Missing dependency in \"{mod_name}\""),
+                                    13.,
+                                    RED_HOVER,
+                                );
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y + 9.,
+                                    match provider {
+                                        Some((_, pname)) => {
+                                            format!("Needs \"{addon}\" (provided by installed mod \"{pname}\")")
+                                        }
+                                        None => format!("Needs \"{addon}\" (not installed locally)"),
+                                    },
+                                    12.,
+                                    MUTED,
+                                );
+                                if let Some((pidx, _)) = provider {
+                                    if button(
+                                        ui,
+                                        rect(row_r.right() - 122., row_r.center().y - 12., 112., 24.),
+                                        "Enable Provider",
+                                        true,
+                                    ) {
+                                        enable_idx = Some(*pidx);
+                                    }
+                                }
+                            }
+                            crate::mod_graph::ModIssue::LoadOrder {
+                                mod_idx,
+                                mod_name,
+                                addon,
+                                dep_idx,
+                                dep_name,
+                            } => {
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y - 8.,
+                                    format!("Load order: \"{mod_name}\" loads before \"{dep_name}\""),
+                                    13.,
+                                    Color32::from_rgb(0xFF, 0xC6, 0x5C),
+                                );
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y + 9.,
+                                    format!("Requires addon \"{addon}\""),
+                                    12.,
+                                    MUTED,
+                                );
+                                if button(
+                                    ui,
+                                    rect(row_r.right() - 98., row_r.center().y - 12., 88., 24.),
+                                    "Fix Order",
+                                    false,
+                                ) {
+                                    fix_single = Some((*dep_idx, *mod_idx));
+                                }
+                            }
+                            crate::mod_graph::ModIssue::PrefixCollision {
+                                prefix,
+                                mod_a,
+                                mod_b,
+                            } => {
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y - 8.,
+                                    format!("PBO prefix conflict: \"{}\"", prefix),
+                                    13.,
+                                    Color32::from_rgb(0xFF, 0x99, 0x44),
+                                );
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y + 9.,
+                                    format!("Both \"{}\" and \"{}\" claim this prefix", mod_a.1, mod_b.1),
+                                    12.,
+                                    MUTED,
+                                );
+                            }
+                            crate::mod_graph::ModIssue::PatchCollision {
+                                patch,
+                                mod_a,
+                                mod_b,
+                            } => {
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y - 8.,
+                                    format!("Duplicate CfgPatches class: \"{}\"", patch),
+                                    13.,
+                                    Color32::from_rgb(0xFF, 0x99, 0x44),
+                                );
+                                text(
+                                    ui,
+                                    row_r.left() + 10.,
+                                    row_r.center().y + 9.,
+                                    format!("Declared in both \"{}\" and \"{}\"", mod_a.1, mod_b.1),
+                                    12.,
+                                    MUTED,
+                                );
+                            }
+                        }
+                        let _ = idx;
+                    }
+                });
+
+            let by = r.bottom() - 48.;
+            if button(ui, rect(x + 14., by, 122., 34.), "Rescan PBOs", false) {
+                rescan = true;
+            }
+            if app.mod_graph_report.load_order_count() > 0 {
+                if button(
+                    ui,
+                    rect(x + 148., by, 174., 34.),
+                    "Fix All Order Issues",
+                    true,
+                ) {
+                    fix_all = true;
+                }
+            }
+            if button(ui, rect(r.right() - 108., by, 94., 34.), "Close", false)
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                close = true;
+            }
+        });
+
+    if rescan {
+        app.mod_graph_cache = crate::mod_graph::ModGraphCache::default();
+        app.trigger_mod_graph_scan();
+    }
+    if let Some(pidx) = enable_idx {
+        if let Some(m) = app.mod_list.get_mut(pidx) {
+            m.enabled = true;
+            app.recompute_mod_graph();
+            app.save_session();
+        }
+    }
+    if let Some((dep_idx, user_idx)) = fix_single {
+        if dep_idx < app.mod_list.len() && user_idx < app.mod_list.len() && dep_idx > user_idx {
+            let item = app.mod_list.remove(dep_idx);
+            app.mod_list.insert(user_idx, item);
+            app.recompute_mod_graph();
+            app.save_session();
+        }
+    }
+    if fix_all {
+        let new_order =
+            crate::mod_graph::compute_reordered_indices(app.mod_list.len(), &app.mod_graph_report);
+        let old = std::mem::take(&mut app.mod_list);
+        let mut slots: Vec<Option<ModEntry>> = old.into_iter().map(Some).collect();
+        app.mod_list = new_order
+            .into_iter()
+            .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+            .collect();
+        app.recompute_mod_graph();
+        app.save_session();
+    }
+    if close {
+        app.mod_graph_open = false;
+    }
+}
+
+fn disk_cleaner_modal(ctx: &egui::Context, app: &mut LauncherApp) {
+    use crate::cleaner::CleanupKind;
+    let screen = ctx.screen_rect();
+    let mut close = false;
+    let mut rescan = false;
+    let mut execute_action: Option<super::CleanerAction> = None;
+
+    egui::Area::new(egui::Id::new("disk-cleaner-modal"))
+        .fixed_pos(screen.min)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (bg, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            shade(ui, bg, 185);
+            let box_w = 780.0_f32.min((screen.width() - 40.).max(420.));
+            let box_h = 500.0_f32.min((screen.height() - 60.).max(320.));
+            let r = Rect::from_center_size(screen.center(), vec2(box_w, box_h));
+            let x = r.left();
+            let y = r.top();
+            ui.painter().rect_filled(r, 0., Color32::from_gray(17));
+            border(ui, r, LINE);
+            ui.painter()
+                .rect_filled(rect(x, y, box_w, 40.), 0., Color32::from_gray(28));
+            text(ui, x + 16., y + 20., "Workshop Disk Cleaner", 16., WHITE);
+            let summary = if app.cleaner_scanning {
+                "Scanning Steam Workshop folders…".to_owned()
+            } else if let Some(rep) = &app.cleaner_report {
+                format!(
+                    "Total: {} · Leftover: {} · Unused: {}",
+                    super::downloads::format_bytes(rep.total_bytes),
+                    super::downloads::format_bytes(rep.leftover_bytes),
+                    super::downloads::format_bytes(rep.unused_bytes),
+                )
+            } else {
+                String::new()
+            };
+            ui.painter().display_text(
+                pos2(r.right() - 44., y + 20.),
+                Align2::RIGHT_CENTER,
+                &summary,
+                FontId::proportional(12.5),
+                MUTED,
+            );
+            if hit(ui, rect(r.right() - 36., y, 36., 40.), "dc-close").clicked() {
+                close = true;
+            }
+            for dir in [-1., 1.] {
+                let c = pos2(r.right() - 18., y + 20.);
+                ui.painter().line_segment(
+                    [c + vec2(-5., -5. * dir), c + vec2(5., 5. * dir)],
+                    Stroke::new(2.0_f32, WHITE),
+                );
+            }
+
+            // Quick selection toolbar.
+            if button(ui, rect(x + 14., y + 48., 122., 26.), "Select Leftover", false) {
+                if let Some(rep) = &app.cleaner_report {
+                    for it in &rep.items {
+                        if it.kind == CleanupKind::LeftoverFolder {
+                            app.cleaner_selected.insert(it.id);
+                        }
+                    }
+                }
+            }
+            if button(ui, rect(x + 144., y + 48., 122., 26.), "Select Unused", false) {
+                if let Some(rep) = &app.cleaner_report {
+                    for it in &rep.items {
+                        if it.kind == CleanupKind::UnusedSubscription {
+                            app.cleaner_selected.insert(it.id);
+                        }
+                    }
+                }
+            }
+            if button(ui, rect(x + 274., y + 48., 74., 26.), "Clear", false) {
+                app.cleaner_selected.clear();
+            }
+            if button(ui, rect(x + 356., y + 48., 84., 26.), "Rescan", false) {
+                rescan = true;
+            }
+            if let Some(notice) = &app.cleaner_notice {
+                ui.painter().display_text(
+                    pos2(r.right() - 16., y + 61.),
+                    Align2::RIGHT_CENTER,
+                    notice,
+                    FontId::proportional(12.5),
+                    Color32::from_rgb(0x88, 0xFF, 0xCC),
+                );
+            }
+
+            let list_r = rect(x + 14., y + 84., box_w - 28., box_h - 156.);
+            ui.painter().rect_filled(list_r, 0., Color32::from_gray(11));
+            border(ui, list_r, LINE);
+            let mut inner = ui.child_ui_with_id_source(
+                list_r.shrink(6.),
+                egui::Layout::top_down(egui::Align::Min),
+                "dc-scroll",
+            );
+            egui::ScrollArea::vertical()
+                .id_source("dc-items-list")
+                .auto_shrink([false, false])
+                .show(&mut inner, |ui| {
+                    let Some(rep) = app.cleaner_report.as_ref() else {
+                        ui.add_space(20.);
+                        ui.label(
+                            egui::RichText::new("Scanning Workshop folders…")
+                                .color(MUTED)
+                                .size(14.),
+                        );
+                        return;
+                    };
+                    if rep.items.is_empty() {
+                        ui.add_space(20.);
+                        ui.label(
+                            egui::RichText::new("No Steam Workshop mod folders found.")
+                                .color(MUTED)
+                                .size(14.),
+                        );
+                        return;
+                    }
+                    for item in &rep.items {
+                        let (row_r, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
+                        if !ui.is_rect_visible(row_r) {
+                            continue;
+                        }
+                        ui.painter().rect_filled(
+                            row_r.shrink2(vec2(0., 1.)),
+                            0.,
+                            Color32::from_gray(20),
+                        );
+                        let selectable = item.kind != CleanupKind::InUse;
+                        if selectable {
+                            let mut checked = app.cleaner_selected.contains(&item.id);
+                            if check(
+                                ui,
+                                row_r.left() + 8.,
+                                row_r.center().y,
+                                "",
+                                &mut checked,
+                                ("dc-sel", item.id),
+                            ) {
+                                if checked {
+                                    app.cleaner_selected.insert(item.id);
+                                } else {
+                                    app.cleaner_selected.remove(&item.id);
+                                }
+                            }
+                        }
+                        ui.painter()
+                            .with_clip_rect(rect(
+                                row_r.left() + 34.,
+                                row_r.top(),
+                                (row_r.width() - 290.).max(80.),
+                                row_r.height(),
+                            ))
+                            .display_text(
+                                pos2(row_r.left() + 36., row_r.center().y - 6.),
+                                Align2::LEFT_CENTER,
+                                &item.name,
+                                FontId::proportional(13.5),
+                                if selectable { WHITE } else { MUTED },
+                            );
+                        text(
+                            ui,
+                            row_r.left() + 36.,
+                            row_r.center().y + 9.,
+                            &item.reason,
+                            11.,
+                            MUTED,
+                        );
+                        let (pill_txt, pill_col) = match item.kind {
+                            CleanupKind::LeftoverFolder => ("Leftover", RED_HOVER),
+                            CleanupKind::UnusedSubscription => {
+                                ("Unused", Color32::from_rgb(0xE0, 0xA8, 0x2E))
+                            }
+                            CleanupKind::InUse => ("In use", Color32::from_rgb(0x00, 0xD0, 0x84)),
+                        };
+                        let pill = rect(row_r.right() - 186., row_r.center().y - 10., 76., 20.);
+                        ui.painter().rect_filled(pill, 3., Color32::from_gray(30));
+                        border(ui, pill, pill_col);
+                        ui.painter().display_text(
+                            pill.center() - vec2(0., 0.5),
+                            Align2::CENTER_CENTER,
+                            pill_txt,
+                            FontId::proportional(11.5),
+                            pill_col,
+                        );
+                        ui.painter().display_text(
+                            pos2(row_r.right() - 10., row_r.center().y),
+                            Align2::RIGHT_CENTER,
+                            &super::downloads::format_bytes(item.size_bytes),
+                            FontId::proportional(13.),
+                            WHITE,
+                        );
+                    }
+                });
+
+            let by = r.bottom() - 56.;
+            if let Some(confirm) = app.cleaner_confirm.clone() {
+                let (prompt, ok_label, is_red) = match &confirm {
+                    super::CleanerAction::DeleteLeftover(ids) => {
+                        let bytes: u64 = app
+                            .cleaner_report
+                            .as_ref()
+                            .map(|rep| {
+                                rep.items
+                                    .iter()
+                                    .filter(|i| ids.contains(&i.id))
+                                    .map(|i| i.size_bytes)
+                                    .sum()
+                            })
+                            .unwrap_or(0);
+                        (
+                            format!(
+                                "Permanently delete {} leftover folders ({})? Cannot be undone.",
+                                ids.len(),
+                                super::downloads::format_bytes(bytes)
+                            ),
+                            "Confirm Delete",
+                            true,
+                        )
+                    }
+                    super::CleanerAction::Unsubscribe(ids) => {
+                        let bytes: u64 = app
+                            .cleaner_report
+                            .as_ref()
+                            .map(|rep| {
+                                rep.items
+                                    .iter()
+                                    .filter(|i| ids.contains(&i.id))
+                                    .map(|i| i.size_bytes)
+                                    .sum()
+                            })
+                            .unwrap_or(0);
+                        (
+                            format!(
+                                "Unsubscribe from {} unused mods ({}) in Steam?",
+                                ids.len(),
+                                super::downloads::format_bytes(bytes)
+                            ),
+                            "Confirm Unsubscribe",
+                            true,
+                        )
+                    }
+                };
+                text(ui, x + 16., by + 18., prompt, 13., Color32::from_rgb(0xFF, 0xD2, 0x6A));
+                if button(ui, rect(r.right() - 266., by + 2., 152., 34.), ok_label, is_red) {
+                    execute_action = Some(confirm);
+                }
+                if button(ui, rect(r.right() - 104., by + 2., 90., 34.), "Cancel", false) {
+                    app.cleaner_confirm = None;
+                }
+            } else {
+                let (mut sel_leftover, mut sel_left_b) = (Vec::new(), 0u64);
+                let (mut sel_unused, mut sel_unused_b) = (Vec::new(), 0u64);
+                if let Some(rep) = &app.cleaner_report {
+                    for it in &rep.items {
+                        if !app.cleaner_selected.contains(&it.id) {
+                            continue;
+                        }
+                        match it.kind {
+                            CleanupKind::LeftoverFolder => {
+                                sel_leftover.push(it.id);
+                                sel_left_b = sel_left_b.saturating_add(it.size_bytes);
+                            }
+                            CleanupKind::UnusedSubscription => {
+                                sel_unused.push(it.id);
+                                sel_unused_b = sel_unused_b.saturating_add(it.size_bytes);
+                            }
+                            CleanupKind::InUse => {}
+                        }
+                    }
+                }
+                if !sel_leftover.is_empty() && !app.cleaner_busy {
+                    let lbl = format!(
+                        "Delete Leftover ({})",
+                        super::downloads::format_bytes(sel_left_b)
+                    );
+                    if button(ui, rect(x + 14., by + 2., 210., 34.), &lbl, true) {
+                        app.cleaner_confirm = Some(super::CleanerAction::DeleteLeftover(sel_leftover));
+                    }
+                }
+                if !sel_unused.is_empty() && !app.cleaner_busy {
+                    let bx = if sel_left_b > 0 { x + 234. } else { x + 14. };
+                    let lbl = format!(
+                        "Unsubscribe ({})",
+                        super::downloads::format_bytes(sel_unused_b)
+                    );
+                    if button(ui, rect(bx, by + 2., 200., 34.), &lbl, false) {
+                        app.cleaner_confirm = Some(super::CleanerAction::Unsubscribe(sel_unused));
+                    }
+                }
+                if app.cleaner_report.as_ref().is_some_and(|r| !r.subscriptions_known) {
+                    text(
+                        ui,
+                        x + 14.,
+                        by + 42.,
+                        "Steam offline — leftover detection requires Steam connection.",
+                        11.5,
+                        MUTED,
+                    );
+                }
+                if button(ui, rect(r.right() - 104., by + 2., 90., 34.), "Close", false)
+                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    close = true;
+                }
+            }
+        });
+
+    if rescan {
+        app.start_disk_cleaner_scan();
+    }
+    if let Some(action) = execute_action {
+        match action {
+            super::CleanerAction::DeleteLeftover(ids) => {
+                if let Some(ws) = app
+                    .cleaner_report
+                    .as_ref()
+                    .and_then(|r| r.workshop_root.clone())
+                {
+                    if let Some(subs) = app.steam.subscriptions() {
+                        let game = app.paths.game_dir.clone();
+                        let tx = app.tx.clone();
+                        let ctx = ctx.clone();
+                        app.cleaner_busy = true;
+                        std::thread::Builder::new()
+                            .name("workshop-delete".into())
+                            .spawn(move || {
+                                let (deleted, reclaimed_bytes, errors) =
+                                    crate::cleaner::delete_leftover_folders(&ws, &game, &ids, &subs);
+                                let _ = tx.send(super::GuiEvent::DiskCleaned {
+                                    deleted,
+                                    reclaimed_bytes,
+                                    errors,
+                                });
+                                ctx.request_repaint();
+                            })
+                            .ok();
+                    } else {
+                        app.fail("Cannot delete leftover folders while Steam subscriptions are unavailable.");
+                        app.cleaner_confirm = None;
+                    }
+                }
+            }
+            super::CleanerAction::Unsubscribe(ids) => {
+                let count = ids.len();
+                match app.steam.subscribe(ids, app.tx.clone(), true) {
+                    Ok(()) => {
+                        app.cleaner_confirm = None;
+                        app.cleaner_selected.clear();
+                        app.cleaner_notice = Some(format!(
+                            "Requested Steam unsubscribe for {count} mods."
+                        ));
+                    }
+                    Err(e) => {
+                        app.fail(e);
+                        app.cleaner_confirm = None;
+                    }
+                }
+            }
+        }
+    }
+    if close {
+        app.cleaner_open = false;
+        app.cleaner_confirm = None;
     }
 }
 

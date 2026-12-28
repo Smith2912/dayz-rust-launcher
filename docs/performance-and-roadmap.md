@@ -55,11 +55,12 @@ Seamless DayZ dark/red visual theme with optional expanded Pro views. Every feat
   - Slot-open auto-queue single-server A2S watcher with toast/sound/auto-join.
 - **Verified gates:** 91/91 unit tests passing, 0 compiler warnings, `benchmark_local_browser` on 9,698 Community rows at `262.1 µs` filter+sort / `158.6 µs` smart+tag / `7 ns` cached hit, `installed_theme` passed, EXE `11,778,048` B.
 
-### Wave 2 (v0.4) — Power-User Mod & Disk Manager
+### Wave 2 (v0.4) — Power-User Mod & Disk Manager *(Shipped in `v0.4.0`)*
 - Orphaned GB Workshop cleaner.
 - Mod dependency & PBO conflict graph.
 - Shareable compact modpack codes.
 - Live in-launcher Workshop download speed/ETA monitor.
+- **Verified gates:** 99/99 unit tests passing, 0 compiler warnings, 40 real mods (121 PBOs) scanned in `98.4 ms` / analyzed in `140.7 µs`, `benchmark_local_browser` on 9,698 Community rows at `268.9 µs` filter+sort / `157.5 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,075,008` B.
 
 ### Wave 3 (v0.5) — System Tweaker + Server Owner Ecosystem
 - Per-server mod-update diffs.

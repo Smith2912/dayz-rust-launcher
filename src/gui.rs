@@ -5,6 +5,7 @@ mod art;
 mod browser;
 mod catalog;
 mod desktop;
+mod downloads;
 mod friends;
 mod intel;
 mod live;
@@ -139,8 +140,21 @@ enum GuiEvent {
     GameGone,
     Exited(Option<i32>),
     DiagnosisReady(Box<crate::diagnostics::Diagnosis>),
+    ModGraphReady(crate::mod_graph::ModGraphCache),
+    DiskScanReady(Box<crate::cleaner::DiskScanReport>),
+    DiskCleaned {
+        deleted: usize,
+        reclaimed_bytes: u64,
+        errors: Vec<String>,
+    },
     NewsFetched(Result<NewsCache, String>),
     ServerDetail(String, u32, String, String, u32, u32, u32), // ip, port, name, map, players, max, ping_ms
+}
+
+#[derive(Clone)]
+pub(super) enum CleanerAction {
+    DeleteLeftover(Vec<u64>),
+    Unsubscribe(Vec<u64>),
 }
 
 pub struct LauncherApp {
@@ -166,6 +180,20 @@ pub struct LauncherApp {
     mod_watch: mods_page::FolderWatch,
     steam: steam::Steam,
     desktop: desktop::Desktop,
+    pub(super) downloads: downloads::DownloadTracker,
+    pub(super) mod_graph_cache: crate::mod_graph::ModGraphCache,
+    pub(super) mod_graph_report: crate::mod_graph::ModGraphReport,
+    pub(super) mod_graph_scanning: bool,
+    pub(super) mod_graph_open: bool,
+    pub(super) pack_code_input: String,
+    pub(super) pack_code_notice: Option<String>,
+    pub(super) cleaner_open: bool,
+    pub(super) cleaner_scanning: bool,
+    pub(super) cleaner_report: Option<crate::cleaner::DiskScanReport>,
+    pub(super) cleaner_selected: rustc_hash::FxHashSet<u64>,
+    pub(super) cleaner_confirm: Option<CleanerAction>,
+    pub(super) cleaner_busy: bool,
+    pub(super) cleaner_notice: Option<String>,
     pub(super) friends: friends::FriendsRadar,
     pub(super) intel: intel::ServerIntel,
     pub(super) watcher: watcher::SlotWatcher,
@@ -412,6 +440,20 @@ impl LauncherApp {
             mod_watch: Default::default(),
             steam: steam::Steam::default(),
             desktop: desktop::Desktop::new(cc),
+            downloads: downloads::DownloadTracker::default(),
+            mod_graph_cache: crate::mod_graph::ModGraphCache::default(),
+            mod_graph_report: crate::mod_graph::ModGraphReport::default(),
+            mod_graph_scanning: false,
+            mod_graph_open: false,
+            pack_code_input: String::new(),
+            pack_code_notice: None,
+            cleaner_open: false,
+            cleaner_scanning: false,
+            cleaner_report: None,
+            cleaner_selected: rustc_hash::FxHashSet::default(),
+            cleaner_confirm: None,
+            cleaner_busy: false,
+            cleaner_notice: None,
             friends: friends::FriendsRadar::default(),
             intel: intel::ServerIntel::default(),
             watcher: watcher::SlotWatcher::default(),
@@ -694,6 +736,16 @@ impl eframe::App for LauncherApp {
                             self.merge_friend_servers();
                         }
                     }
+                    let dl_ids = self
+                        .steam
+                        .active_download_ids()
+                        .into_iter()
+                        .chain(self.mod_list.iter().filter_map(|m| m.steam_id));
+                    self.downloads
+                        .poll(&client, dl_ids, self.preparing.is_some() || self.page == Page::Mods);
+                    if self.downloads.has_activity() {
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
                 }
                 self.watcher.tick(&self.steam.engine, &self.tx, ctx);
                 self.intel
@@ -829,7 +881,13 @@ impl eframe::App for LauncherApp {
                     }
                 }
                 let status = if let Some(job) = &self.preparing {
-                    job.status()
+                    if self.downloads.active_count > 0 {
+                        self.downloads
+                            .footer_summary()
+                            .unwrap_or_else(|| job.status())
+                    } else {
+                        job.status()
+                    }
                 } else if self.running {
                     if self.game_pid.is_none() {
                         if self.be_status == "closing" {
@@ -842,6 +900,8 @@ impl eframe::App for LauncherApp {
                     } else {
                         "Game running".to_owned()
                     }
+                } else if let Some(dl) = self.downloads.footer_summary() {
+                    dl
                 } else {
                     if self.steam.activities() > 0 {
                         format!("Workshop · {} pending items", self.steam.activities())
@@ -1154,6 +1214,91 @@ impl LauncherApp {
         if need_details && !self.offline() {
             servers_page::kick_detail_fetch(self);
         }
+    }
+    pub(super) fn recompute_mod_graph(&mut self) {
+        let inputs: Vec<crate::mod_graph::ModScanInput> = self
+            .mod_list
+            .iter()
+            .map(|m| crate::mod_graph::ModScanInput {
+                path: m.path.clone(),
+                display: m.display.clone(),
+                enabled: m.enabled,
+            })
+            .collect();
+        self.mod_graph_report = crate::mod_graph::analyze(&inputs, &self.mod_graph_cache);
+    }
+    pub(super) fn trigger_mod_graph_scan(&mut self) {
+        if self.offline() || self.mod_graph_scanning {
+            return;
+        }
+        let inputs: Vec<crate::mod_graph::ModScanInput> = self
+            .mod_list
+            .iter()
+            .map(|m| crate::mod_graph::ModScanInput {
+                path: m.path.clone(),
+                display: m.display.clone(),
+                enabled: m.enabled,
+            })
+            .collect();
+        let game = self.paths.game_dir.clone();
+        let prev = self.mod_graph_cache.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        self.mod_graph_scanning = true;
+        std::thread::Builder::new()
+            .name("mod-graph-scan".into())
+            .spawn(move || {
+                let cache = crate::mod_graph::scan_mods_parallel(&inputs, &game, &prev);
+                let _ = tx.send(GuiEvent::ModGraphReady(cache));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+    pub(super) fn start_disk_cleaner_scan(&mut self) {
+        if self.cleaner_scanning {
+            return;
+        }
+        self.cleaner_scanning = true;
+        self.cleaner_notice = None;
+        self.cleaner_confirm = None;
+        let ws = crate::cleaner::workshop_root(&self.paths.game_dir);
+        let subs = self.steam.subscriptions();
+        let enabled_ids: Vec<u64> = self
+            .mod_list
+            .iter()
+            .filter(|m| m.enabled)
+            .filter_map(|m| m.steam_id)
+            .collect();
+        let presets = self.presets.clone();
+        let default_preset =
+            Some(presets::default_preset_path(&presets::presets_folder()));
+        let server_mods_dir = session::path("server-mods-v1");
+        let known_names: rustc_hash::FxHashMap<u64, String> = self
+            .mod_list
+            .iter()
+            .filter_map(|m| Some((m.steam_id?, m.display.clone())))
+            .collect();
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        std::thread::Builder::new()
+            .name("workshop-disk-scan".into())
+            .spawn(move || {
+                let refs = crate::cleaner::collect_referenced_ids(
+                    &enabled_ids,
+                    &presets,
+                    default_preset.as_deref(),
+                    server_mods_dir.as_deref(),
+                );
+                let report = crate::cleaner::scan_workshop_disk(
+                    ws,
+                    subs.as_ref(),
+                    &refs,
+                    &known_names,
+                );
+                let _ = tx.send(GuiEvent::DiskScanReady(Box::new(report)));
+                ctx.request_repaint();
+            })
+            .ok();
     }
     pub(super) fn run_diagnostics(&mut self, exit_code: Option<i32>, recent_only: bool) {
         let mods: Vec<crate::diagnostics::ModHint> = self
@@ -1605,9 +1750,47 @@ impl LauncherApp {
                         })
                         .ok();
                     self.push_log(format!("bootstrap ready: {} mods", self.mod_list.len()));
+                    self.trigger_mod_graph_scan();
                 }
                 GuiEvent::SignaturesReady(results) => {
                     mods_page::apply_signatures(&mut self.mod_list, results);
+                }
+                GuiEvent::ModGraphReady(cache) => {
+                    self.mod_graph_cache = cache;
+                    self.mod_graph_scanning = false;
+                    self.recompute_mod_graph();
+                }
+                GuiEvent::DiskScanReady(report) => {
+                    self.cleaner_scanning = false;
+                    self.cleaner_selected.retain(|id| {
+                        report.items.iter().any(|it| {
+                            it.id == *id && it.kind != crate::cleaner::CleanupKind::InUse
+                        })
+                    });
+                    self.cleaner_report = Some(*report);
+                }
+                GuiEvent::DiskCleaned {
+                    deleted,
+                    reclaimed_bytes,
+                    errors,
+                } => {
+                    self.cleaner_busy = false;
+                    self.cleaner_confirm = None;
+                    self.cleaner_selected.clear();
+                    let size_txt = downloads::format_bytes(reclaimed_bytes);
+                    self.cleaner_notice = Some(if errors.is_empty() {
+                        format!("Deleted {deleted} leftover folders · reclaimed {size_txt}.")
+                    } else {
+                        format!(
+                            "Deleted {deleted} folders ({size_txt}) · {} warnings (see log).",
+                            errors.len()
+                        )
+                    });
+                    for e in errors {
+                        self.push_log(format!("Disk Cleaner: {e}"));
+                    }
+                    mods_page::refresh(self);
+                    self.start_disk_cleaner_scan();
                 }
                 GuiEvent::Cached(list, book) => self.install_catalog(list, book),
                 GuiEvent::ListRow(g, row) => self.list_row(g, row),

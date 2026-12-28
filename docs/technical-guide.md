@@ -163,6 +163,24 @@ Built on top of the `v0.2.0` release with zero new crate dependencies and zero c
 
 `installed_theme` passed in `0.02 s`.
 
+### v0.4.0 Power-User Mod & Disk Manager
+
+Built on top of `v0.3.0` with zero new crate dependencies and zero compiler warnings (`dayz-launcher-rs.exe` is `12,075,008` B, +297 KB vs `v0.3.0`; **99 passed, 0 failed, 18 ignored**).
+
+- **Shareable compact modpack codes (`src/packcode.rs`, `src/presets.rs`):** `DZPACK1:<base64url>` payload with version byte, optional sanitized name (≤ 64 UTF-8 bytes), LEB128 count, zig-zag signed delta varints preserving exact load order, and trailing CRC32 (`< 600` chars for 70 mods). Tolerates whitespace/line wraps, rejects corruption/version mismatch/empty lists, and is auto-detected by `presets::parse_workshop_list` inside `.txt` files.
+- **Live Workshop download speed & ETA (`src/gui/downloads.rs`, `src/gui/steam.rs`):** Polls `ISteamUGC::item_state` and `item_download_info` (250 ms active / 2 s idle) with EMA-smoothed speed (`0.35 / 0.65`) and ETA. Feeds the footer summary, top **Mods** banner, per-mod inline progress bars, and amber **Update** buttons.
+- **Mod dependency & PBO conflict detector (`src/mod_graph.rs`):** Off-UI parallel scanner reading PBO `sreV` prefixes, `$pboprefix$`, rapified `\x00raP` `config.bin`, and `config.cpp` (`CfgPatches` + `requiredAddons`) with per-mod `addons` mtime caching. Ignores vanilla `DZ_*`/`dayz_*` and core addons, flags missing dependencies (with 1-click **Enable Provider**), load-order inversions (with 1-click **Fix Order** / **Fix All Order Issues**), and PBO prefix / `CfgPatches` collisions. Verified read-only against 40 real installed Workshop mods (121 PBOs): **`98.4 ms`** parallel scan, **`140.7 µs`** graph analysis.
+- **Opt-in Workshop Disk Cleaner (`src/cleaner.rs`):** On-demand parallel scan of `workshop/content/221100` (skipping NTFS junctions/reparse points), cross-referencing enabled mods, `.preset2` + `dayz.defaultpreset2`, and `%LOCALAPPDATA%\dayz-launcher-rs\server-mods-v1`. Classifies **Leftover**, **Unused**, and **In use** items. Two-step confirmation required before unsubscribing or deleting unsubscribed leftover folders; deletion enforces canonical parent under `workshop/content/221100`, refuses subscribed IDs, and removes dangling `!dzbl/@*_<id>` junctions without following them.
+
+#### Local browser benchmark (`v0.4.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 280 | `518.6 µs` | `7.44 µs` (85 hits) | `2.25 µs` (20 hits) | `7 ns` | `116 ns` |
+| Community | 9,698 | `10.00 ms` | `268.9 µs` (3,310 hits) | `157.5 µs` (2,254 hits) | `6 ns` | `728 ns` |
+
+`installed_theme` passed in `0.02 s`.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

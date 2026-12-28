@@ -10,6 +10,10 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
+- **Reclaim wasted disk space with the Workshop Disk Cleaner (opt-in).** Open **Mods → Disk Cleaner** to see exact GB used by every installed mod, spot leftover folders from unsubscribed mods and mods not used by any preset or saved server, and safely clean them up with explicit confirmation.
+- **Catch missing mod dependencies and conflicts before launching.** Click **Deps OK / Issues** on the **Mods** page to see missing dependencies (with one-click **Enable Provider** when already installed), load-order problems (with one-click **Fix Order** / **Fix All Order Issues**), and conflicting mods before DayZ crashes.
+- **Share a full mod list in a single Discord message.** Click **Preset → Copy Pack Code** to copy a compact `DZPACK1:...` code preserving your exact mod order, and paste it into **Preset → Import** (or a `.txt` file) to load the exact same list on another PC.
+- **Live Workshop download speed and ETA.** Watch real-time download progress bars, MB/s speed, and estimated time remaining directly inside the **Mods** page and footer while mods download or update.
 - **See where your Steam friends are playing.** Friends currently on a DayZ server appear as badges right on server rows and in the **Friends** tab so you can spot them and click **Join**. Nothing about your friends is saved to disk.
 - **Smarter, faster server search.** Type quick filters right into the search box—like `map:sakhal ping:<80 1pp modded unlocked nonfull friend`—or short abbreviations like `skhl` or `wwpve` across nearly 10,000 servers with zero lag.
 - **Personal server notes and player-count history.** Expand any server to write private notes (wipe day, rules, base grid) and view a local player-count chart that builds automatically as you refresh.
@@ -56,6 +60,8 @@ Click any screenshot to see it full size.
 | Deal with a server that can’t send its whole mod list | The launcher warns that required mods may be missing. | Review the mods the server did send, check a previous setup or import the owner’s list. |
 | Finding servers & friends | Basic text search and dropdown filters. | Type quick tags (`map:sakhal ping:<80 1pp friend`) or abbreviations (`skhl`, `wwpve`), see live friend badges right on rows, keep private notes and view local player-count charts. |
 | Full servers & crashes | Refresh manually and read raw crash logs yourself. | Opt-in open-slot watcher with chime/taskbar alert (and optional auto-join), plus a plain-English crash/kick helper with one-click mod repair. |
+| Sharing a mod list & checking dependencies | Export/import `.html` files and find broken load orders by launching and crashing. | One-message copy-paste pack codes plus automatic missing-dependency, load-order and conflict checking right on the **Mods** page. |
+| Managing mod disk space & downloads | Clean folders manually and switch to Steam to check download progress. | Built-in **Disk Cleaner** showing GB per mod (with safe confirmation) plus live MB/s progress bars and ETA inside the launcher. |
 
 **What happened on a real server?** On one heavily modded server, the vanilla launcher showed the warning and an empty list. In a separate test on the same server, my launcher found all **79 mods** the server listed. All 79 were already installed. DayZ loaded them in order and connected successfully.
 
@@ -78,7 +84,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 *I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.3.0 keeps the v0.2.0 speed baseline** (`~0.16–0.26 ms` structured/fuzzy search across `9,698` servers, `7 ns` cached frames).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.4.0 keeps the v0.2.0 speed baseline** (`~0.16–0.27 ms` search/filter/sort across `9,698` servers, `6 ns` cached frames, and `~98 ms` to scan 40 mods / 121 mod files for dependencies).
 - **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
 - **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 

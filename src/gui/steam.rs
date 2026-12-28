@@ -82,6 +82,9 @@ impl Steam {
     pub fn busy(&self, id: u64) -> bool {
         self.pending.contains(&id) || self.downloads.contains(&id)
     }
+    pub fn active_download_ids(&self) -> Vec<u64> {
+        self.downloads.iter().copied().collect()
+    }
     pub fn connect(&mut self) -> Result<Client, String> {
         if let Some(client) = &self.client {
             return Ok(client.clone());
