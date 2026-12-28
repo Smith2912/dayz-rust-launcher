@@ -71,6 +71,7 @@ impl Job {
         args: Vec<String>,
         selection: Vec<AddonId>,
         subscriptions: Vec<u64>,
+        wake: Option<eframe::egui::Context>,
     ) -> Result<Self> {
         let (events, rx) = mpsc::channel();
         let (tx, result) = mpsc::channel();
@@ -82,6 +83,9 @@ impl Job {
             .spawn(move || {
                 let r = prepare(client, &game, args, selection, &subscriptions, rx, &state);
                 let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
             })?;
         Ok(Self {
             events,
@@ -210,60 +214,108 @@ fn subscribe(client: Option<&Client>, ids: &[u64], progress: &Progress) -> Resul
     Ok(())
 }
 // A fresh details query lets current subscriptions share a Steam round trip.
+// Launches all 50-item batches concurrently and polls at 2ms cadence.
 // Missing, private, cached, stale or incomplete responses take DownloadItem.
 fn live_versions(client: &Client, ids: &[u64], cancel: &AtomicBool) -> Result<HashMap<u64, u32>> {
-    let mut versions = HashMap::new();
+    let mut versions = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(versions);
+    }
     let ugc = client.ugc();
-    for window in ids.chunks(4 * 50) {
-        let (tx, rx) = mpsc::channel();
-        let mut remaining = 0;
-        for group in window.chunks(50) {
-            ensure!(!cancel.load(Relaxed), "Cancelled");
-            let Ok(query) = ugc.query_items(group.iter().copied().map(PublishedFileId).collect())
-            else {
-                continue;
-            };
-            let tx = tx.clone();
-            query.set_allow_cached_response(0).fetch(move |reply| {
-                let mut rows = vec![];
-                if let Ok(page) = reply {
-                    if !page.was_cached() {
-                        for i in 0..page.returned_results() {
-                            if let Some(row) = page.get(i) {
-                                if row.consumer_app_id == Some(steamworks::AppId(221100))
-                                    && !row.banned
-                                    && row.file_type == steamworks::FileType::Community
-                                    && !row.title.trim().is_empty()
-                                    && row.time_updated != 0
-                                {
-                                    rows.push((row.published_file_id.0, row.time_updated));
-                                }
+    let (tx, rx) = mpsc::channel();
+    let mut remaining = 0;
+    for group in ids.chunks(50) {
+        ensure!(!cancel.load(Relaxed), "Cancelled");
+        let Ok(query) = ugc.query_items(group.iter().copied().map(PublishedFileId).collect())
+        else {
+            continue;
+        };
+        let tx = tx.clone();
+        query.set_allow_cached_response(0).fetch(move |reply| {
+            let mut rows = vec![];
+            if let Ok(page) = reply {
+                if !page.was_cached() {
+                    for i in 0..page.returned_results() {
+                        if let Some(row) = page.get(i) {
+                            if row.consumer_app_id == Some(steamworks::AppId(221100))
+                                && !row.banned
+                                && row.file_type == steamworks::FileType::Community
+                                && !row.title.trim().is_empty()
+                                && row.time_updated != 0
+                            {
+                                rows.push((row.published_file_id.0, row.time_updated));
                             }
                         }
                     }
                 }
-                let _ = tx.send(rows);
-            });
-            remaining += 1;
-        }
-        drop(tx);
-        let start = Instant::now();
-        while remaining > 0 && start.elapsed() < Duration::from_secs(4) {
-            ensure!(!cancel.load(Relaxed), "Cancelled");
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(rows) => {
-                    versions.extend(rows);
-                    remaining -= 1;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(_) => {}
             }
-        }
-        if remaining > 0 {
-            break;
+            let _ = tx.send(rows);
+        });
+        remaining += 1;
+    }
+    drop(tx);
+    let start = Instant::now();
+    while remaining > 0 && start.elapsed() < Duration::from_secs(6) {
+        ensure!(!cancel.load(Relaxed), "Cancelled");
+        match rx.recv_timeout(Duration::from_millis(2)) {
+            Ok(rows) => {
+                versions.extend(rows);
+                remaining -= 1;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => {}
         }
     }
     Ok(versions)
+}
+
+/// Short-lived (15s) cache of live Steam `time_updated` values from speculative
+/// review pre-warms. Never bypasses live `item_state`, `item_install_info`, USN,
+/// or manifest checks on Join.
+const SPECULATIVE_TTL: Duration = Duration::from_secs(15);
+
+fn speculative_cache() -> &'static std::sync::Mutex<HashMap<u64, (Instant, u32)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (Instant, u32)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn prewarm_versions(client: &Client, ids: Vec<u64>) {
+    if ids.is_empty() || full_check() {
+        return;
+    }
+    let client = client.clone();
+    std::thread::Builder::new()
+        .name("speculative-versions".into())
+        .spawn(move || {
+            crate::winproc::set_below_normal_priority();
+            let cancel = AtomicBool::new(false);
+            if let Ok(rows) = live_versions(&client, &ids, &cancel) {
+                let now = Instant::now();
+                let mut cache = speculative_cache().lock().unwrap();
+                cache.retain(|_, (t, _)| now.duration_since(*t) < SPECULATIVE_TTL);
+                for (id, ts) in rows {
+                    cache.insert(id, (now, ts));
+                }
+            }
+        })
+        .ok();
+}
+
+fn take_fresh_versions(ids: &[u64]) -> (HashMap<u64, u32>, Vec<u64>) {
+    let now = Instant::now();
+    let mut cache = speculative_cache().lock().unwrap();
+    cache.retain(|_, (t, _)| now.duration_since(*t) < SPECULATIVE_TTL);
+    let mut known = HashMap::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    for &id in ids {
+        if let Some(&(_, ts)) = cache.get(&id) {
+            known.insert(id, ts);
+        } else {
+            missing.push(id);
+        }
+    }
+    (known, missing)
 }
 
 // Do not partially subscribe to a server list when Steam cannot identify
@@ -325,7 +377,9 @@ fn prepare(
             .is_some_and(|key| key.eq_ignore_ascii_case("-connect"))
     });
     let mut repair = HashSet::new();
+    let mut deferred_verify: Vec<(u64, String)> = Vec::new();
     loop {
+        deferred_verify.clear();
         let checked = integrity::verify(
             selection.len(),
             &progress.cancel,
@@ -363,8 +417,39 @@ fn prepare(
                         .context("Steam is required to prepare Workshop mods")?;
                     let ugc = client.ugc();
                     let ids: Vec<_> = queue.collect();
+                    // Start local USN checks concurrently with Steam's live version query!
+                    let mut pre_verified = HashMap::<u64, (u32, u64, String)>::new();
+                    if !force && repair.is_empty() {
+                        for &id in &ids {
+                            let file = PublishedFileId(id);
+                            let state = ugc.item_state(file);
+                            if current(state) && state.contains(ItemState::SUBSCRIBED) {
+                                if let Some(info) = ugc.item_install_info(file) {
+                                    if info.timestamp != 0
+                                        && workshop_id(Path::new(&info.folder)) == Some(id)
+                                        && Path::new(&info.folder).join("addons").is_dir()
+                                    {
+                                        push(Item {
+                                            folder: PathBuf::from(&info.folder),
+                                            workshop: Some(id),
+                                        })?;
+                                        pre_verified.insert(
+                                            id,
+                                            (info.timestamp, info.size_on_disk, info.folder),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let versions = if force && subscriptions.is_empty() && !joining {
                         HashMap::new()
+                    } else if !force && repair.is_empty() {
+                        let (mut known, missing) = take_fresh_versions(&ids);
+                        if !missing.is_empty() {
+                            known.extend(live_versions(client, &missing, &progress.cancel)?);
+                        }
+                        known
                     } else {
                         live_versions(client, &ids, &progress.cancel)?
                     };
@@ -376,9 +461,25 @@ fn prepare(
                     }
                     let mut downloads = Vec::new();
                     let mut ready = Vec::new();
+                    let mut stale_pre = HashSet::new();
+                    #[cfg(test)]
+                    let mut pre_matched = 0usize;
                     for id in ids {
                         let file = PublishedFileId(id);
                         let state = ugc.item_state(file);
+                        if let Some((ts, size, folder)) = pre_verified.remove(&id) {
+                            if confirmed(state, versions.get(&id).copied(), ts) {
+                                stamps.insert(id, (ts, size));
+                                folders.insert(id, folder);
+                                progress.ready.fetch_add(1, Relaxed);
+                                #[cfg(test)]
+                                {
+                                    pre_matched += 1;
+                                }
+                                continue;
+                            }
+                            stale_pre.insert(id);
+                        }
                         if !force
                             && !repair.contains(&id)
                             && current(state)
@@ -406,7 +507,7 @@ fn prepare(
                     "Steam version check {:?}, {} live records, {} matched, {} download requests",
                     start.elapsed(),
                     versions.len(),
-                    ready.len(),
+                    pre_matched + ready.len(),
                     downloads.len()
                 );
                     let mut queue = downloads.into_iter().peekable();
@@ -466,10 +567,14 @@ fn prepare(
                                 "Steam still has an older version of Workshop item {id}. Wait for the update and retry."
                             );
                                 stamps.insert(id, (info.timestamp, info.size_on_disk));
-                                push(Item {
-                                    folder: PathBuf::from(&info.folder),
-                                    workshop: Some(id),
-                                })?;
+                                if stale_pre.contains(&id) {
+                                    deferred_verify.push((id, info.folder.clone()));
+                                } else {
+                                    push(Item {
+                                        folder: PathBuf::from(&info.folder),
+                                        workshop: Some(id),
+                                    })?;
+                                }
                                 folders.insert(id, info.folder);
                                 progress.ready.fetch_add(1, Relaxed);
                                 last = Instant::now();
@@ -501,7 +606,41 @@ fn prepare(
             },
         );
         match checked {
-            Ok(()) => break,
+            Ok(()) => {
+                if !deferred_verify.is_empty() {
+                    let extra_done = AtomicUsize::new(0);
+                    let extra_count = deferred_verify.len();
+                    let extra_res = integrity::verify(
+                        extra_count,
+                        &progress.cancel,
+                        &extra_done,
+                        true,
+                        |push| {
+                            for (id, folder) in &deferred_verify {
+                                push(Item {
+                                    folder: PathBuf::from(folder),
+                                    workshop: Some(*id),
+                                })?;
+                            }
+                            Ok(())
+                        },
+                    );
+                    if let Err(error) = extra_res {
+                        let Some(affected) =
+                            repair_batch(&error, &repair, progress.cancel.load(Relaxed))
+                        else {
+                            return Err(error);
+                        };
+                        repair = affected;
+                        progress.repairing.store(repair.len(), Relaxed);
+                        progress.verified.store(0, Relaxed);
+                        folders.clear();
+                        stamps.clear();
+                        continue;
+                    }
+                }
+                break;
+            }
             Err(error) => {
                 let Some(affected) = repair_batch(&error, &repair, progress.cancel.load(Relaxed))
                 else {
@@ -610,7 +749,7 @@ pub fn headless(game: &Path, mut args: Vec<String>) -> Result<Vec<String>> {
             }
         })
     });
-    let job = Job::start(client.clone(), game.into(), args, ids, vec![])?;
+    let job = Job::start(client.clone(), game.into(), args, ids, vec![], None)?;
     loop {
         if let Some(c) = &client {
             c.run_callbacks();
@@ -618,7 +757,7 @@ pub fn headless(game: &Path, mut args: Vec<String>) -> Result<Vec<String>> {
         for event in rx.try_iter() {
             let _ = job.events.send(event);
         }
-        match job.result.recv_timeout(Duration::from_millis(20)) {
+        match job.result.recv_timeout(Duration::from_millis(2)) {
             Ok(Ok(prepared)) => return Ok(prepared.args),
             Ok(Err(e)) => bail!(e),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Verification worker closed"),

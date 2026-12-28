@@ -1,13 +1,19 @@
 //! Launcher shell. The supplied 1248x841 reference shows Mods, with a single
 //! center-cropped photo behind the rail, banner and translucent content.
+mod a2s_engine;
 mod art;
 mod browser;
 mod catalog;
 mod desktop;
 mod live;
-pub fn software_rendering() -> bool {
-    pages::Views::new().software
+pub fn initial_views(safe_mode: bool) -> pages::Views {
+    if safe_mode {
+        pages::Views::default()
+    } else {
+        pages::Views::new()
+    }
 }
+pub use pages::NetworkSpeed;
 pub mod html;
 pub mod mods_page;
 pub mod news_page;
@@ -61,9 +67,63 @@ impl Page {
     }
 }
 
+struct BootstrapData {
+    game_version: String,
+    params_text: String,
+    server_ip: String,
+    server_port: String,
+    mod_list: Vec<mods_page::ModEntry>,
+    presets: Vec<PresetInfo>,
+    active_preset: Option<String>,
+    news: Option<NewsCache>,
+    session: Option<session::Session>,
+}
+
+#[derive(Default)]
+pub(super) struct Icons {
+    pub scene: Option<egui::TextureHandle>,
+    pub logo: Option<egui::TextureHandle>,
+    pub options: Option<egui::TextureHandle>,
+    pub favorite: Option<egui::TextureHandle>,
+    pub empty_star: Option<egui::TextureHandle>,
+    pub lock: Option<egui::TextureHandle>,
+    pub modded: Option<egui::TextureHandle>,
+    pub be: Option<egui::TextureHandle>,
+    pub day: Option<egui::TextureHandle>,
+    pub night: Option<egui::TextureHandle>,
+    pub refresh: Option<egui::TextureHandle>,
+    pub sort: Option<egui::TextureHandle>,
+    pub filter: Option<egui::TextureHandle>,
+}
+
+impl Icons {
+    fn install(&mut self, name: &str, tex: egui::TextureHandle) {
+        match name {
+            "scene" => self.scene = Some(tex),
+            "logo" => self.logo = Some(tex),
+            "options" => self.options = Some(tex),
+            "favorite" => self.favorite = Some(tex),
+            "empty-star" => self.empty_star = Some(tex),
+            "lock" => self.lock = Some(tex),
+            "modded" => self.modded = Some(tex),
+            "be" => self.be = Some(tex),
+            "day" => self.day = Some(tex),
+            "night" => self.night = Some(tex),
+            "refresh" => self.refresh = Some(tex),
+            "sort" => self.sort = Some(tex),
+            "filter" => self.filter = Some(tex),
+            _ => {}
+        }
+    }
+}
+
 enum GuiEvent {
     Be(BeEvent),
     Log(String),
+    ArtReady(Vec<(&'static str, egui::ColorImage)>),
+    FontsReady(Option<Vec<u8>>, Option<Vec<u8>>),
+    BootstrapReady(Box<BootstrapData>),
+    SignaturesReady(Vec<(String, bool)>),
     Cached(browser::ServerList, catalog::Catalog),
     ListRow(u64, ServerRow),
     Requirements(u64, Box<ServerRow>, Result<review::Requirements, String>),
@@ -82,6 +142,17 @@ pub struct LauncherApp {
     #[cfg(debug_assertions)]
     captures: Option<screenshots::Run>,
     ui_context: egui::Context,
+    started_at: std::time::Instant,
+    frame_count: u64,
+    steam_deferred: bool,
+    prerefresh_done: bool,
+    startup_logged: bool,
+    bootstrap_done: bool,
+    art_done: bool,
+    deferred_fonts: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    pub(super) icons: Icons,
+    cmd_args: Vec<String>,
+    cmd_use_be: bool,
     session: session::Session,
     safe_mode: bool,
     capture_mode: bool,
@@ -157,6 +228,10 @@ fn texture(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> egui::Textu
     if let Some(t) = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return t;
     }
+    if bytes.is_empty() {
+        let fallback = egui::ColorImage::new([1, 1], Color32::TRANSPARENT);
+        return ctx.load_texture(name, fallback, egui::TextureOptions::NEAREST);
+    }
     let image = image::load_from_memory(bytes)
         .unwrap_or_else(|_| image::load_from_memory(include_bytes!("../assets/icon.png")).unwrap())
         .to_rgba8();
@@ -167,6 +242,17 @@ fn texture(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> egui::Textu
     let tex = ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
     tex
+}
+
+pub(super) fn draw_icon(ui: &egui::Ui, tex: Option<&egui::TextureHandle>, r: Rect, tint: Color32) {
+    if let Some(tex) = tex {
+        ui.painter().image(
+            tex.id(),
+            r,
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            tint,
+        );
+    }
 }
 
 fn icon(ui: &egui::Ui, name: &'static str, bytes: &[u8], r: Rect, tint: Color32) {
@@ -187,13 +273,11 @@ fn chevron(ui: &egui::Ui, c: egui::Pos2, open: bool, color: Color32) {
     ));
 }
 
-fn scene(ui: &egui::Ui, screen: Rect) {
-    let bytes = art::get("bg_1.jpg");
-    if bytes.is_empty() {
+fn scene(ui: &egui::Ui, screen: Rect, tex: Option<&egui::TextureHandle>) {
+    let Some(tex) = tex else {
         ui.painter().rect_filled(screen, 0., PANEL2);
         return;
-    }
-    let tex = texture(ui.ctx(), "scene", bytes);
+    };
     // WPF UniformToFill keeps the scene centered at both aspect ratios.
     let size = tex.size_vec2();
     let scale = (screen.width() / size.x).max(screen.height() / size.y);
@@ -221,46 +305,46 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(v);
 }
 
-impl LauncherApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, cmd: &crate::params::CommandParameters) -> Self {
-        // Use the system face when present, retaining egui's glyph fallbacks.
-        let mut fonts = egui::FontDefinitions::default();
-        if let Some(bytes) = std::env::var_os("WINDIR").and_then(|dir| {
-            std::fs::read(std::path::PathBuf::from(dir).join("Fonts/arial.ttf")).ok()
-        }) {
-            fonts
-                .font_data
-                .insert("Arial".into(), egui::FontData::from_owned(bytes));
-            fonts
-                .families
-                .get_mut(&egui::FontFamily::Proportional)
-                .unwrap()
-                .insert(0, "Arial".into());
-        }
-        let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
-        if let Some(bytes) = std::env::var_os("WINDIR").and_then(|root| {
-            std::fs::read(std::path::PathBuf::from(root).join("Fonts/arialbd.ttf")).ok()
-        }) {
-            fonts
-                .font_data
-                .insert("Arial Bold".into(), egui::FontData::from_owned(bytes));
-            bold.insert(0, "Arial Bold".into());
-        }
+fn apply_system_fonts(
+    ctx: &egui::Context,
+    regular: Option<Vec<u8>>,
+    bold_bytes: Option<Vec<u8>>,
+) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = regular {
+        fonts
+            .font_data
+            .insert("Arial".into(), egui::FontData::from_owned(bytes));
         fonts
             .families
-            .insert(egui::FontFamily::Name("bold".into()), bold);
-        cc.egui_ctx.set_fonts(fonts);
+            .get_mut(&egui::FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "Arial".into());
+    }
+    let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Some(bytes) = bold_bytes {
+        fonts
+            .font_data
+            .insert("Arial Bold".into(), egui::FontData::from_owned(bytes));
+        bold.insert(0, "Arial Bold".into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("bold".into()), bold);
+    ctx.set_fonts(fonts);
+}
+
+impl LauncherApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cmd: &crate::params::CommandParameters,
+        paths: GamePaths,
+        mut views: pages::Views,
+    ) -> Self {
         apply_theme(&cc.egui_ctx);
         // Keep the fixed rails and the server toolbar usable when resizing.
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(960., 520.)));
-        let paths = GamePaths::locate().unwrap_or_else(|_| GamePaths {
-            game_dir: std::env::current_dir().unwrap_or_default(),
-            game_exe: "DayZ_x64.exe".into(),
-            battl_eye_exe: "DayZ_BE.exe".into(),
-        });
-        art::load(&paths.game_dir);
-        let settings = Settings::load(&paths.game_dir);
         let (tx, rx) = mpsc::channel();
         #[cfg(debug_assertions)]
         let captures = screenshots::Run::new();
@@ -268,46 +352,44 @@ impl LauncherApp {
         let offline = captures.is_some();
         #[cfg(not(debug_assertions))]
         let offline = false;
-        let mut steam = steam::Steam::default();
-        if !offline {
-            let _ = steam.connect();
-        }
-        let mut mod_list = mods_page::scan_mods(&paths.game_dir, steam.subscriptions().as_ref());
-        let presets = presets::load_presets(&presets::presets_folder());
-        // EULA display preferences are independent of anti-cheat selection.
-        let use_be = true;
-        let params_text = if cmd.non_launcher_parameters.is_empty() {
-            settings.last_parameters.clone()
-        } else {
-            crate::params::join(&cmd.non_launcher_parameters)
-        };
-        let server_ip = settings.server_ip.clone();
-        let server_port = settings.server_port.clone();
-        let news_cache = news::load_cache(offline);
 
-        let mut views = if cmd.safe_mode {
-            pages::Views::default()
+        let cmd_args = cmd.non_launcher_parameters.clone();
+        let params_text = if cmd_args.is_empty() {
+            String::new()
         } else {
-            pages::Views::new()
+            crate::params::join(&cmd_args)
         };
         views.show_log = cmd.dev_mode;
         views.params.set_command(!params_text.is_empty());
         let page = pages::START_PAGES[views.default_page];
-        mods_page::scan_watched(&mut mod_list, &views.watched, &paths.game_dir);
+        let watched = views.watched.clone();
+        let safe_mode = cmd.safe_mode;
+
         let mut app = Self {
             #[cfg(debug_assertions)]
             captures,
             capture_mode: offline,
             ui_context: cc.egui_ctx.clone(),
+            started_at: std::time::Instant::now(),
+            frame_count: 0,
+            steam_deferred: !offline,
+            prerefresh_done: offline || safe_mode,
+            startup_logged: false,
+            bootstrap_done: false,
+            art_done: false,
+            deferred_fonts: None,
+            icons: Icons::default(),
+            cmd_args: cmd_args.clone(),
+            cmd_use_be: cmd.use_battl_eye,
             session: session::Session::default(),
-            safe_mode: cmd.safe_mode,
+            safe_mode,
             pending_join: None,
             preparing: None,
             mod_watch: Default::default(),
-            steam,
+            steam: steam::Steam::default(),
             desktop: desktop::Desktop::new(cc),
             review: Default::default(),
-            peers: if offline || cmd.safe_mode {
+            peers: if offline || safe_mode {
                 Default::default()
             } else {
                 review::discovery::Peers::restore()
@@ -315,13 +397,13 @@ impl LauncherApp {
             views,
             status: status::SteamStatus::default(),
             browser: servers_page::Browser::default(),
-            game_version: Self::game_version(&paths),
-            paths,
+            game_version: "…".into(),
+            paths: paths.clone(),
             page,
-            use_be,
+            use_be: true,
             params_text,
-            server_ip,
-            server_port,
+            server_ip: String::new(),
+            server_port: String::new(),
             direct_open: false,
             servers: Vec::new(),
             tab: servers_page::ServerList::Favorites,
@@ -331,14 +413,14 @@ impl LauncherApp {
             mod_search: String::new(),
             local_path: String::new(),
             local_open: false,
-            mod_list,
-            presets,
+            mod_list: Vec::new(),
+            presets: Vec::new(),
             active_preset: None,
             preset_new_name: String::new(),
-            news: news_cache,
+            news: None,
             news_post: None,
             news_page_idx: 1,
-            news_pending: true,
+            news_pending: !offline,
             log: vec!["launcher-rs ready".into()],
             rx,
             tx: tx.clone(),
@@ -347,50 +429,133 @@ impl LauncherApp {
             be_status: "ready".into(),
         };
 
-        app.update_ownership();
-        app.news_pending = !offline;
-        if !offline {
+        if offline {
+            #[cfg(debug_assertions)]
+            typography::mark_warm();
+            let reg = std::env::var_os("WINDIR").and_then(|d| {
+                std::fs::read(std::path::PathBuf::from(d).join("Fonts/arial.ttf")).ok()
+            });
+            let bold = std::env::var_os("WINDIR").and_then(|d| {
+                std::fs::read(std::path::PathBuf::from(d).join("Fonts/arialbd.ttf")).ok()
+            });
+            apply_system_fonts(&cc.egui_ctx, reg, bold);
+            let decoded = art::load_and_decode(&paths.game_dir);
+            app.install_art(&cc.egui_ctx, decoded);
+            app.game_version = Self::game_version(&paths);
+            let settings = Settings::load(&paths.game_dir);
+            if app.params_text.is_empty() {
+                app.params_text = settings.last_parameters.clone();
+            }
+            app.server_ip = settings.server_ip.clone();
+            app.server_port = settings.server_port.clone();
+            app.mod_list = mods_page::scan_mods(&paths.game_dir, None);
+            mods_page::scan_watched(&mut app.mod_list, &watched, &paths.game_dir);
+            app.presets = presets::load_presets(&presets::presets_folder());
+            app.active_preset = mods_page::last_preset(&app.presets);
+            app.news = news::load_cache(true);
+            app.preload_servers();
+            app.tab.refresh(&mut app);
+            app.bootstrap_done = true;
+            app.art_done = true;
+            return app;
+        }
+
+        // Spawn all non-UI startup work concurrently. Avoid calling request_repaint()
+        // from startup threads so they never preempt Frame 1's window-show breather.
+        {
+            let tx_f = tx.clone();
+            std::thread::Builder::new()
+                .name("fonts-load".into())
+                .spawn(move || {
+                    let read = |name: &str| {
+                        std::env::var_os("WINDIR").and_then(|d| {
+                            std::fs::read(std::path::PathBuf::from(d).join("Fonts").join(name)).ok()
+                        })
+                    };
+                    let _ = tx_f.send(GuiEvent::FontsReady(read("arial.ttf"), read("arialbd.ttf")));
+                })
+                .ok();
+        }
+        {
+            let tx_a = tx.clone();
+            let game = paths.game_dir.clone();
+            std::thread::Builder::new()
+                .name("art-and-dwrite".into())
+                .spawn(move || {
+                    let decoded = std::thread::scope(|scope| {
+                        let font_job = scope.spawn(typography::prewarm_standard);
+                        let art_job = scope.spawn(|| art::load_and_decode(&game));
+                        let _ = font_job.join();
+                        art_job.join().unwrap_or_default()
+                    });
+                    crate::perf::mark(&crate::perf::ART_READY_MS);
+                    let _ = tx_a.send(GuiEvent::ArtReady(decoded));
+                })
+                .ok();
+        }
+        {
+            let tx_b = tx.clone();
+            let paths_b = paths.clone();
+            let cmd_empty = cmd_args.is_empty();
+            std::thread::Builder::new()
+                .name("bootstrap".into())
+                .spawn(move || {
+                    let game_version = Self::game_version(&paths_b);
+                    let settings = Settings::load(&paths_b.game_dir);
+                    let mut mod_list = mods_page::scan_mods_fast(&paths_b.game_dir, None);
+                    mods_page::scan_watched(&mut mod_list, &watched, &paths_b.game_dir);
+                    let presets = presets::load_presets(&presets::presets_folder());
+                    let active_preset = mods_page::last_preset(&presets);
+                    let news = news::load_cache(false);
+                    let session = (!safe_mode).then(session::Session::load);
+                    crate::perf::mark(&crate::perf::MODS_READY_MS);
+                    let _ = tx_b.send(GuiEvent::BootstrapReady(Box::new(BootstrapData {
+                        game_version,
+                        params_text: if cmd_empty {
+                            settings.last_parameters
+                        } else {
+                            String::new()
+                        },
+                        server_ip: settings.server_ip,
+                        server_port: settings.server_port,
+                        mod_list,
+                        presets,
+                        active_preset,
+                        news,
+                        session,
+                    })));
+                })
+                .ok();
+        }
+        {
             let tx2 = tx.clone();
             let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                let r = news::fetch_news(2);
-                let _ = tx2.send(GuiEvent::NewsFetched(r));
-                ctx.request_repaint();
-            });
-        }
-        app.active_preset = mods_page::last_preset(&app.presets);
-        if !offline && !cmd.safe_mode {
-            let state = session::Session::load();
-            if let Some(be) = state.be {
-                app.use_be = be || cmd.use_battl_eye
-            }
-            app.views.params.restore(&state.parameters);
-            if !state.last_host.is_empty() {
-                app.server_ip = state.last_host.clone();
-                app.server_port = state.last_port.clone();
-            }
-            if state.be.is_some() {
-                app.active_preset = state.preset.clone();
-                mods_page::add_local_paths(&mut app.mod_list, &state.local);
-                mods_page::select_ids(&mut app.mod_list, &state.enabled_mods);
-            }
-            if let Some(favorites) = state.favorites.as_ref() {
-                app.browser.favorites = favorites.clone();
-                app.browser.loaded = true;
-            }
-            app.session = state;
+            std::thread::Builder::new()
+                .name("news-fetch".into())
+                .spawn(move || {
+                    crate::winproc::set_below_normal_priority();
+                    let r = news::fetch_news(2);
+                    let _ = tx2.send(GuiEvent::NewsFetched(r));
+                    ctx.request_repaint();
+                })
+                .ok();
         }
         app.preload_servers();
-        app.tab.refresh(&mut app);
-        if !offline && !cmd.safe_mode && app.session.be.is_none() {
-            mods_page::apply_preset(&mut app);
-        }
-        if !cmd.non_launcher_parameters.is_empty() {
-            app.views.params.set_command(true);
-        }
-        app.push_log(format!("server list: {} entries", app.servers.len()));
-
         app
+    }
+
+    fn install_art(
+        &mut self,
+        ctx: &egui::Context,
+        decoded: Vec<(&'static str, egui::ColorImage)>,
+    ) {
+        for (name, pixels) in decoded {
+            let id = egui::Id::new(("launcher_image", name));
+            let tex = ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+            self.icons.install(name, tex);
+        }
+        self.art_done = true;
     }
 
     pub fn push_log(&mut self, s: impl Into<String>) {
@@ -413,18 +578,55 @@ impl eframe::App for LauncherApp {
             run.pointer(input);
         }
     }
+    #[cfg(feature = "glow-backend")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.park_servers();
         self.steam.save_partial_lists();
         self.save_session();
     }
+    #[cfg(not(feature = "glow-backend"))]
+    fn on_exit(&mut self) {
+        self.park_servers();
+        self.steam.save_partial_lists();
+        self.save_session();
+    }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for (id, folder) in self.steam.poll(ctx) {
-            mods_page::installed(&mut self.mod_list, id, folder);
-            self.push_log(format!("Workshop item {id} installed."));
+        let frame_start = std::time::Instant::now();
+        self.frame_count = self.frame_count.wrapping_add(1);
+        let is_first = self.frame_count == 1 && !self.offline();
+        let mut ran_steam_this_frame = false;
+        let art_was_done = self.art_done;
+        if is_first {
+            crate::perf::mark(&crate::perf::FIRST_FRAME_MS);
+            // Let eframe show the window (post_rendering) and process Win32
+            // messages cleanly before Frame 2 drains background events.
+            ctx.request_repaint_after(Duration::from_millis(40));
+        } else if self.frame_count == 2 && !self.offline() {
+            if self.steam_deferred {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        } else if self.steam_deferred {
+            self.steam_deferred = false;
+            ran_steam_this_frame = true;
+            let t = std::time::Instant::now();
+            let _ = self.steam.connect();
+            tracing::info!("steam.connect took {:?}", t.elapsed());
+            crate::perf::mark(&crate::perf::STEAM_INIT_MS);
+            self.update_ownership();
+            if self.page == Page::Servers && self.tab.public() {
+                self.warm_lists(false);
+            }
         }
-        for error in self.steam.download_errors(self.preparing.as_ref()) {
-            self.fail(error);
+        if !is_first {
+            let fast_pump = self.preparing.is_some()
+                || (self.browser.mods && self.review.result.is_none());
+            for (id, folder) in self.steam.poll(ctx, fast_pump) {
+                mods_page::installed(&mut self.mod_list, id, folder);
+                self.push_log(format!("Workshop item {id} installed."));
+            }
+            for error in self.steam.download_errors(self.preparing.as_ref()) {
+                self.fail(error);
+            }
         }
         if self.page != Page::Servers && self.browser.mods {
             self.browser.mods = false;
@@ -433,8 +635,43 @@ impl eframe::App for LauncherApp {
             self.review.row = None;
             self.review.password.clear();
         }
-        self.drain_events(ctx);
-        self.poll_preflight(ctx);
+        if !is_first {
+            self.drain_events(ctx);
+            if !ran_steam_this_frame && (art_was_done || !self.art_done) {
+                if let Some((regular, bold)) = self.deferred_fonts.take() {
+                    let t = std::time::Instant::now();
+                    apply_system_fonts(ctx, regular, bold);
+                    tracing::info!("apply_system_fonts took {:?}", t.elapsed());
+                }
+            } else if self.deferred_fonts.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            self.poll_preflight(ctx);
+        }
+        if !self.prerefresh_done
+            && !self.steam_deferred
+            && self.steam.client.is_some()
+            && self.steam.catalogs.len() >= catalog::PUBLIC.len()
+        {
+            if self.started_at.elapsed() >= Duration::from_millis(100) {
+                self.prerefresh_done = true;
+                self.warm_lists_background();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(25));
+            }
+        }
+        if !self.startup_logged
+            && (self.offline()
+                || (self.bootstrap_done
+                    && self.art_done
+                    && !self.steam_deferred
+                    && self.steam.catalogs.len() >= catalog::PUBLIC.len()))
+        {
+            self.startup_logged = true;
+            let summary = crate::perf::startup_summary();
+            tracing::info!("{summary}");
+            self.push_log(summary);
+        }
         if self.page == Page::Mods
             && self.preparing.is_none()
             && !self.offline()
@@ -458,6 +695,12 @@ impl eframe::App for LauncherApp {
         }) {
             self.views.show_log = !self.views.show_log;
         }
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
+            self.views.perf_hud = !self.views.perf_hud;
+            if !self.safe_mode && !self.offline() {
+                self.views.save();
+            }
+        }
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -466,7 +709,7 @@ impl eframe::App for LauncherApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG))
             .show(ctx, |ui| {
-                scene(ui, screen);
+                scene(ui, screen, self.icons.scene.as_ref());
                 self.rail(ui, h);
                 self.banner(ui, w);
                 let body = rect(RAIL_W, BANNER_H, w - RAIL_W, h - BANNER_H - STRIP_H);
@@ -553,11 +796,57 @@ impl eframe::App for LauncherApp {
                     }
                 }
                 pages::overlays(ui, self, w, h);
+                if self.views.perf_hud {
+                    self.draw_perf_hud(ui, w, h);
+                }
             });
+        crate::perf::record_frame_us(frame_start.elapsed().as_micros() as u64);
     }
 }
 
 impl LauncherApp {
+    fn draw_perf_hud(&self, ui: &egui::Ui, _w: f32, h: f32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frame_us = crate::perf::FRAME_US_EMA.load(Relaxed);
+        let frame_ms = frame_us as f32 / 1000.0;
+        let fps = if frame_us > 0 {
+            (1_000_000.0 / frame_us as f32).min(999.0)
+        } else {
+            0.0
+        };
+        let ram_mb = crate::winproc::working_set_bytes().unwrap_or(0) as f32 / (1024.0 * 1024.0);
+        let sent = crate::perf::UDP_SENT.load(Relaxed);
+        let recv = crate::perf::UDP_RECV.load(Relaxed);
+        let inflight = crate::perf::UDP_INFLIGHT.load(Relaxed);
+        let filter_us = crate::perf::FILTER_US.load(Relaxed);
+        let hash_bytes = crate::perf::HASH_BYTES.load(Relaxed);
+        let hash_us = crate::perf::HASH_US.load(Relaxed);
+        let hash_gbs = if hash_us > 0 {
+            (hash_bytes as f64 / 1e9) / (hash_us as f64 / 1e6)
+        } else {
+            0.0
+        };
+        let box_r = rect(RAIL_W + 10., h - STRIP_H - 152., 256., 86.);
+        let p = ui.painter();
+        p.rect_filled(box_r, 0., Color32::from_black_alpha(225));
+        p.rect_stroke(box_r, 0., Stroke::new(1_f32, RED));
+        let lines = [
+            format!("UI  {frame_ms:.2} ms  ({fps:.0} fps)  RAM {ram_mb:.1} MB"),
+            format!("UDP tx:{sent} rx:{recv} inflight:{inflight}"),
+            format!("Filter {filter_us} us  Hash {hash_gbs:.2} GB/s"),
+            crate::perf::startup_summary(),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            p.text(
+                pos2(box_r.left() + 8., box_r.top() + 14. + i as f32 * 18.),
+                Align2::LEFT_CENTER,
+                line,
+                FontId::monospace(10.5),
+                if i == 0 { TEXT } else { MUTED },
+            );
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
     fn banner(&mut self, ui: &mut egui::Ui, w: f32) {
         let p = ui.painter().clone();
         if ui
@@ -570,10 +859,9 @@ impl LauncherApp {
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        icon(
+        draw_icon(
             ui,
-            "logo",
-            crate::gui::art::get("dayz_logo.png"),
+            self.icons.logo.as_ref(),
             rect(48.5, 32., 150., 72.),
             Color32::WHITE,
         );
@@ -622,10 +910,9 @@ impl LauncherApp {
         if resp.hovered() {
             p.rect_filled(options, 0., PANEL2);
         }
-        icon(
+        draw_icon(
             ui,
-            "options",
-            crate::gui::art::get("options.png"),
+            self.icons.options.as_ref(),
             rect(w - 214., 8., 16., 16.),
             TEXT,
         );
@@ -890,6 +1177,7 @@ impl LauncherApp {
             params,
             selection,
             subscriptions,
+            Some(self.ui_context.clone()),
         ) {
             Ok(job) => {
                 self.preparing = Some(job);
@@ -904,7 +1192,7 @@ impl LauncherApp {
         let Some(job) = self.preparing.as_ref() else {
             return;
         };
-        ctx.request_repaint_after(Duration::from_millis(30));
+        ctx.request_repaint_after(Duration::from_millis(2));
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
@@ -990,9 +1278,92 @@ impl LauncherApp {
                             .as_ref()
                             .map(|req| self.subscription_ids(req))
                             .unwrap_or_default();
+                        if let Ok(req) = &result {
+                            if req.ready() && !self.offline() {
+                                if let Some(client) = &self.steam.client {
+                                    let ids: Vec<u64> =
+                                        req.items.iter().filter_map(|m| m.id).collect();
+                                    crate::preflight::prewarm_versions(client, ids);
+                                }
+                            }
+                        }
                         self.review.result = Some(result);
                         self.review.confirm = false;
                     }
+                }
+                GuiEvent::ArtReady(decoded) => {
+                    let t = std::time::Instant::now();
+                    self.install_art(ctx, decoded);
+                    tracing::info!("install_art upload took {:?}", t.elapsed());
+                }
+                GuiEvent::FontsReady(regular, bold) => {
+                    if !self.art_done || self.steam_deferred {
+                        self.deferred_fonts = Some((regular, bold));
+                    } else {
+                        let t = std::time::Instant::now();
+                        apply_system_fonts(ctx, regular, bold);
+                        tracing::info!("apply_system_fonts took {:?}", t.elapsed());
+                    }
+                }
+                GuiEvent::BootstrapReady(data) => {
+                    let data = *data;
+                    self.game_version = data.game_version;
+                    if self.params_text.is_empty() {
+                        self.params_text = data.params_text;
+                    }
+                    if self.server_ip.is_empty() {
+                        self.server_ip = data.server_ip;
+                        self.server_port = data.server_port;
+                    }
+                    self.mod_list = data.mod_list;
+                    self.presets = data.presets;
+                    self.active_preset = data.active_preset;
+                    self.news = data.news;
+                    if let Some(state) = data.session {
+                        if let Some(be) = state.be {
+                            self.use_be = be || self.cmd_use_be;
+                        }
+                        self.views.params.restore(&state.parameters);
+                        if !state.last_host.is_empty() {
+                            self.server_ip = state.last_host.clone();
+                            self.server_port = state.last_port.clone();
+                        }
+                        if state.be.is_some() {
+                            self.active_preset = state.preset.clone();
+                            mods_page::add_local_paths(&mut self.mod_list, &state.local);
+                            mods_page::select_ids(&mut self.mod_list, &state.enabled_mods);
+                        }
+                        if let Some(favorites) = state.favorites.as_ref() {
+                            self.browser.favorites = favorites.clone();
+                            self.browser.loaded = true;
+                            self.browser.rebuild_fav_set();
+                        }
+                        self.session = state;
+                    }
+                    if !self.safe_mode && self.session.be.is_none() {
+                        mods_page::apply_preset(self);
+                    }
+                    if !self.cmd_args.is_empty() {
+                        self.views.params.set_command(true);
+                    }
+                    self.bootstrap_done = true;
+                    let paths: Vec<String> = self.mod_list.iter().map(|m| m.path.clone()).collect();
+                    let game = self.paths.game_dir.clone();
+                    let tx_s = self.tx.clone();
+                    let ctx_s = self.ui_context.clone();
+                    std::thread::Builder::new()
+                        .name("mod-signatures".into())
+                        .spawn(move || {
+                            crate::winproc::set_below_normal_priority();
+                            let results = mods_page::check_signatures_batch(&game, paths);
+                            let _ = tx_s.send(GuiEvent::SignaturesReady(results));
+                            ctx_s.request_repaint();
+                        })
+                        .ok();
+                    self.push_log(format!("bootstrap ready: {} mods", self.mod_list.len()));
+                }
+                GuiEvent::SignaturesReady(results) => {
+                    mods_page::apply_signatures(&mut self.mod_list, results);
                 }
                 GuiEvent::Cached(list, book) => self.install_catalog(list, book),
                 GuiEvent::ListRow(g, row) => self.list_row(g, row),
@@ -1066,6 +1437,8 @@ impl LauncherApp {
                             s.players = Some(players);
                             s.max_players = Some(max);
                             s.ping_ms = Some(ping);
+                            s.rebuild_index();
+                            self.browser.bump_rev();
                             break;
                         }
                     }
@@ -1109,12 +1482,7 @@ fn launch_worker(paths: GamePaths, params: Vec<String>, use_be: bool, tx: mpsc::
         match executor::wait_for_game_process(Duration::from_secs(60)) {
             Some(pid) => {
                 let _ = tx.send(GuiEvent::GameSeen(pid));
-                loop {
-                    std::thread::sleep(Duration::from_secs(5));
-                    if executor::find_game_processes().is_empty() {
-                        break;
-                    }
-                }
+                crate::winproc::wait_for_process_exit(pid, crate::locator::GAME_EXE_64);
                 let _ = tx.send(GuiEvent::GameGone);
             }
             None => {

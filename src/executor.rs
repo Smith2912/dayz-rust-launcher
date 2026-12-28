@@ -12,8 +12,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use sysinfo::System;
-
 use crate::locator::GamePaths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,31 +209,7 @@ impl GameExecutor {
 /// FindGameProcesses: running DayZ_x64.exe instances, excluding dedicated
 /// servers and buldozer (original used WMI Win32_Process CommandLine).
 pub fn find_game_processes() -> Vec<u32> {
-    let mut sys = System::new();
-    sys.refresh_processes();
-
-    let target = crate::locator::GAME_EXE_64.to_ascii_lowercase();
-    let target_stem = target.trim_end_matches(".exe").to_string();
-    let mut pids = Vec::new();
-    for (pid, proc) in sys.processes() {
-        let name = proc.name().to_lowercase();
-        if name != target && name != target_stem {
-            continue;
-        }
-        // sysinfo on Windows exposes cmdline via proc.cmd() -> Vec<String>
-        let cmd = proc
-            .cmd()
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if cmd.contains("-server") || cmd.contains("-buldozer") {
-            tracing::info!("ignoring pid {} (server/buldozer instance)", pid);
-            continue;
-        }
-        pids.push(pid.as_u32());
-    }
-    pids
+    crate::winproc::find_game_processes(crate::locator::GAME_EXE_64)
 }
 
 /// GrabGameProcessAsync equivalent: wait up to `timeout` for a game pid to appear.

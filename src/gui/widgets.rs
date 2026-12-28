@@ -8,11 +8,11 @@ pub fn shade(ui: &egui::Ui, r: Rect, alpha: u8) {
     ui.painter()
         .rect_filled(r, 0., Color32::from_black_alpha(alpha));
 }
-pub fn text(ui: &egui::Ui, x: f32, y: f32, value: impl ToString, size: f32, color: Color32) {
+pub fn text(ui: &egui::Ui, x: f32, y: f32, value: impl AsRef<str>, size: f32, color: Color32) {
     ui.painter().display_text(
         pos2(x, y),
         Align2::LEFT_CENTER,
-        value.to_string(),
+        value.as_ref(),
         FontId::proportional(size),
         color,
     );

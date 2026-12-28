@@ -61,6 +61,19 @@ pub fn scan_mods(
     game_dir: &Path,
     subscriptions: Option<&std::collections::HashSet<u64>>,
 ) -> Vec<ModEntry> {
+    let mut out = scan_mods_fast(game_dir, subscriptions);
+    for m in &mut out {
+        m.signatures_present = has_signatures(&game_dir.join(&m.path));
+    }
+    out
+}
+
+/// Fast startup mod scan that skips per-mod `addons/` directory reads so the
+/// Mods list populates immediately. Signatures fill in on a background thread.
+pub fn scan_mods_fast(
+    game_dir: &Path,
+    subscriptions: Option<&std::collections::HashSet<u64>>,
+) -> Vec<ModEntry> {
     let mut out: Vec<ModEntry> = Vec::new();
     let mut seen = std::collections::HashMap::<PathBuf, usize>::new();
     for root in ["!dzbl", "!Workshop"] {
@@ -143,11 +156,30 @@ pub fn scan_mods(
             out.push(entry(path.into(), name, None));
         }
     }
-    for m in &mut out {
-        m.signatures_present = has_signatures(&game_dir.join(&m.path));
-    }
     out.sort_by_cached_key(|m| m.display.to_lowercase());
     out
+}
+
+pub fn check_signatures_batch(game_dir: &Path, paths: Vec<String>) -> Vec<(String, bool)> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let ok = has_signatures(&game_dir.join(&p));
+            (p, ok)
+        })
+        .collect()
+}
+
+pub fn apply_signatures(mods: &mut [ModEntry], results: Vec<(String, bool)>) {
+    let map: rustc_hash::FxHashMap<String, bool> = results
+        .into_iter()
+        .map(|(p, ok)| (p.to_ascii_lowercase(), ok))
+        .collect();
+    for m in mods {
+        if let Some(&ok) = map.get(&m.path.to_ascii_lowercase()) {
+            m.signatures_present = ok;
+        }
+    }
 }
 
 fn workshop_root(game: &Path) -> Option<PathBuf> {

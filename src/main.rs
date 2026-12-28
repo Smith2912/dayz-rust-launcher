@@ -4,15 +4,18 @@
 //! Ported from the decompiled DayZLauncher.exe (ILSpy output in ~/dayz-re/launcher/decompiled).
 //! CLI parity first; the WPF GUI gets an egui port on top of this same core.
 
+mod bincache;
 mod executor;
 mod gui;
 mod locator;
 mod integrity;
+mod perf;
 mod preflight;
 mod news;
 mod params;
 mod presets;
 mod settings;
+mod winproc;
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,15 +24,32 @@ use executor::{BattlEyeLogMode, BeEvent, GameExecutor};
 use locator::GamePaths;
 use params::{parameters_contains_server, CommandParameters};
 
+const ICON_64_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon_64.rgba"));
+const ICON_16_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon_16.rgba"));
+
 fn launcher_icon(size: u32) -> egui::IconData {
-    let pixels = image::load_from_memory(include_bytes!("../assets/icon.png"))
-        .expect("built-in launcher icon")
-        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
-        .into_rgba8();
-    egui::IconData {
-        rgba: pixels.into_raw(),
-        width: size,
-        height: size,
+    match size {
+        64 => egui::IconData {
+            rgba: ICON_64_RGBA.to_vec(),
+            width: 64,
+            height: 64,
+        },
+        16 => egui::IconData {
+            rgba: ICON_16_RGBA.to_vec(),
+            width: 16,
+            height: 16,
+        },
+        _ => {
+            let pixels = image::load_from_memory(include_bytes!("../assets/icon.png"))
+                .expect("built-in launcher icon")
+                .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            egui::IconData {
+                rgba: pixels.into_raw(),
+                width: size,
+                height: size,
+            }
+        }
     }
 }
 
@@ -47,6 +67,7 @@ fn main() -> anyhow::Result<()> {
     result
 }
 fn run() -> anyhow::Result<()> {
+    perf::init();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -61,29 +82,35 @@ fn run() -> anyhow::Result<()> {
     if elevate_to_steam_level(&args)? {
         return Ok(());
     }
+    perf::mark(&perf::ELEVATION_MS);
 
     let cmd = CommandParameters::parse(&args);
     let paths = GamePaths::locate()?;
+    perf::mark(&perf::PATHS_MS);
     tracing::info!(
         "game dir: {:?}, BE exe exists: {}",
         paths.game_dir,
         paths.battl_eye_exe.exists()
     );
 
-    let executor = GameExecutor::new(paths);
-
     // -nolauncher: headless launch path (used by Steam "Play" with launch options).
     if cmd.no_launcher {
+        let executor = GameExecutor::new(paths);
         let use_be = cmd.use_battl_eye && !parameters_contains_server(&cmd.non_launcher_parameters);
         let args = preflight::headless(&executor.paths.game_dir, cmd.non_launcher_parameters)?;
         return headless_run(&executor, &args, use_be);
     }
 
+    let views = if cmd.safe_mode {
+        gui::initial_views(true)
+    } else {
+        gui::initial_views(false)
+    };
+    let sw = cmd.disable_hw_acceleration || views.software;
+
     // GUI mode: egui port of the WPF shell.
     let options = eframe::NativeOptions {
-        hardware_acceleration: if cmd.disable_hw_acceleration
-            || (!cmd.safe_mode && gui::software_rendering())
-        {
+        hardware_acceleration: if sw {
             eframe::HardwareAcceleration::Off
         } else {
             eframe::HardwareAcceleration::Preferred
@@ -95,10 +122,11 @@ fn run() -> anyhow::Result<()> {
             .with_resizable(true),
         ..Default::default()
     };
+    perf::mark(&perf::WINDOW_CREATE_MS);
     eframe::run_native(
         "DayZ Launcher",
         options,
-        Box::new(move |cc| Box::new(gui::LauncherApp::new(cc, &cmd))),
+        Box::new(move |cc| Box::new(gui::LauncherApp::new(cc, &cmd, paths, views))),
     )
     .map_err(|e| anyhow::anyhow!("gui failed: {e}"))
 }
@@ -142,12 +170,12 @@ fn headless_run(
             }
         }
 
-        // When BE stream ends, wait for the game (if we know its pid) to exit.
-        if let Some(pid) = game_pid {
-            wait_for_pid(pid);
-        } else {
-            let _ = child.wait();
-        }
+    if let Some(pid) = game_pid {
+        winproc::wait_for_process_exit(pid, crate::locator::GAME_EXE_64);
+        println!("game process {} gone", pid);
+    } else {
+        let _ = child.wait();
+    }
     } else {
         let status = child.wait()?;
         println!("game exited with {:?}", status.code());
@@ -155,34 +183,10 @@ fn headless_run(
     Ok(())
 }
 
-fn wait_for_pid(pid: u32) {
-    // Poll until the pid disappears (CloseGameInstancies / exit monitoring parity).
-    loop {
-        std::thread::sleep(Duration::from_secs(5));
-        let running = executor::find_game_processes();
-        if !running.contains(&pid) {
-            println!("game process {} gone", pid);
-            break;
-        }
-    }
-}
-
 /// Elevation parity: if every steam.exe process is elevated, relaunch ourselves
 /// with runas and a "restart restartAsPriviledged" token (their typo, kept).
 fn elevate_to_steam_level(args: &[String]) -> anyhow::Result<bool> {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes();
-    let steam: Vec<_> = sys
-        .processes()
-        .iter()
-        .filter(|(_, p)| p.name().eq_ignore_ascii_case("steam"))
-        .collect();
-
-    if steam.is_empty()
-        || !steam
-            .iter()
-            .all(|(_, p)| process_is_elevated(p.pid().as_u32()))
-    {
+    if !winproc::steam_all_elevated() {
         return Ok(false);
     }
     if args
@@ -204,22 +208,4 @@ fn elevate_to_steam_level(args: &[String]) -> anyhow::Result<bool> {
         .args(["-NoProfile", "-Command", &ps])
         .status()?;
     Ok(status.success())
-}
-
-fn process_is_elevated(pid: u32) -> bool {
-    // ACCESS_DENIED on OpenProcess with QUERY_LIMITED_INFORMATION => elevated process.
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(desired: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return true; // ERROR_ACCESS_DENIED = 5 => elevated
-        }
-        CloseHandle(h);
-    }
-    false
 }

@@ -1,18 +1,32 @@
 //! Verify installed content against the Steam client's own installed manifest.
 //! Workshop files are read-only. Never repair by deleting user files.
+//!
+//! Performance architecture:
+//! - Hardware SHA-NI via `sha1 0.10` (runtime CPU feature dispatch)
+//! - `FILE_FLAG_SEQUENTIAL_SCAN` + `FILE_SHARE_READ` with 1 MiB reusable buffers
+//! - Redundant `metadata()` eliminated via `FileStandardInfo`
+//! - File-level LPT work-stealing across `available_parallelism().clamp(4, 12)` workers
+//! - Single consolidated CRC32-protected binary USN DB (`verified-v2.bin`)
 mod revisions;
 use anyhow::{ensure, Context, Result};
 use prost::Message;
-use revisions::{Index, Revision};
-use ring::digest;
+use revisions::{Records, Revision, VerifiedDb};
+use rustc_hash::FxHashMap;
+use sha1::{Digest, Sha1};
 use std::os::windows::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
 };
+
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+const HASH_BUF_SIZE: usize = 1024 * 1024; // 1 MiB
 
 #[derive(Message, Clone, PartialEq)]
 struct Payload {
@@ -39,6 +53,7 @@ struct Metadata {
     #[prost(bool, tag = "4")]
     encrypted: bool,
 }
+
 fn section<'a>(buf: &mut &'a [u8], magic: u32) -> Result<&'a [u8]> {
     let header = buf.get(..8).context("Short Steam manifest header")?;
     ensure!(
@@ -50,6 +65,7 @@ fn section<'a>(buf: &mut &'a [u8], magic: u32) -> Result<&'a [u8]> {
     *buf = &buf[8 + n..];
     Ok(data)
 }
+
 fn payload(bytes: &[u8], id: u64) -> Result<Payload> {
     let mut buf = bytes;
     let data = section(&mut buf, 0x71f617d0)?;
@@ -60,10 +76,7 @@ fn payload(bytes: &[u8], id: u64) -> Result<Payload> {
     );
     Ok(Payload::decode(data)?)
 }
-// Steam writes this section as a flat list of item IDs with one block each.
-// Do not use WorkshopItemDetails, which can describe a pending update.
-// Steam may replace the ACF between callbacks while committing another
-// item. Wait briefly for publication, never relax checks on the resulting data.
+
 fn retry_index<T>(root: &Path, mut read: impl FnMut() -> Result<T>) -> Result<T> {
     let start = std::time::Instant::now();
     loop {
@@ -78,6 +91,7 @@ fn retry_index<T>(root: &Path, mut read: impl FnMut() -> Result<T>) -> Result<T>
         }
     }
 }
+
 fn installed(root: &Path) -> Result<HashMap<u64, u64>> {
     let input = fs::read_to_string(root.join("appworkshop_221100.acf"))?;
     let body = input
@@ -110,6 +124,7 @@ fn installed(root: &Path) -> Result<HashMap<u64, u64>> {
     ensure!(depth == 0, "Incomplete Steam install index");
     Ok(ids)
 }
+
 fn depot() -> Option<PathBuf> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let key = RegKey::predef(HKEY_CURRENT_USER)
@@ -117,137 +132,83 @@ fn depot() -> Option<PathBuf> {
         .ok()?;
     Some(PathBuf::from(key.get_value::<String, _>("SteamPath").ok()?).join("depotcache"))
 }
-fn check_file(
+
+fn check_single_file(
     path: &Path,
     m: &Mapping,
     buf: &mut [u8],
     cancel: &AtomicBool,
-    index: &mut Index,
-) -> Result<bool> {
+    previous: Option<&Records>,
+) -> Result<(bool, Option<Revision>)> {
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     // FILE_SHARE_READ keeps the revision stable through the digest check.
-    let mut f = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
-    ensure!(f.metadata()?.len() == m.size, "Size mismatch");
+    // FILE_FLAG_SEQUENTIAL_SCAN maximizes NVMe read-ahead throughput.
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)?;
+    let (size, revision) = Revision::read_size_and_revision(&f, m)
+        .context("Cannot query file size/revision")?;
+    ensure!(size == m.size, "Size mismatch");
     // Steam records an all-zero digest for some empty files. Size was checked above.
     if m.size == 0 && m.sha == [0; 20] {
-        return Ok(false);
+        return Ok((false, None));
     }
-    let revision = Revision::read(&f, m);
-    if let Some(r) = revision {
-        if index.matches(&m.name, &r) {
-            index.record(&m.name, r);
-            return Ok(true);
+    if let (Some(r), Some(prev)) = (revision, previous) {
+        if prev.get(&m.name) == Some(&r) {
+            return Ok((true, Some(r)));
         }
     }
-    let mut hash = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let mut hasher = Sha1::new();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let n = f.read(buf)?;
         if n == 0 {
             break;
         }
-        hash.update(&buf[..n]);
+        hasher.update(&buf[..n]);
     }
-    ensure!(hash.finish().as_ref() == m.sha, "Content mismatch");
-    if let Some(r) = revision {
-        index.record(&m.name, r);
-    }
-    Ok(false)
+    let digest = hasher.finalize();
+    ensure!(digest.as_slice() == m.sha.as_slice(), "Content mismatch");
+    Ok((false, revision))
 }
+
 #[derive(Default)]
 struct Stats {
     reused: AtomicUsize,
     hashed: AtomicUsize,
     bytes: AtomicU64,
 }
+
 // Local DayZ packages carry a trailing NUL and the SHA-1 of the PBO body.
 // This catches damaged local packages. It does not establish publisher identity.
 fn check_local(path: &Path, buf: &mut [u8], cancel: &AtomicBool) -> Result<()> {
-    let mut file = fs::File::open(path)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)?;
     let len = file.metadata()?.len();
     ensure!(len >= 42, "Truncated local PBO");
     let mut body = (&mut file).take(len - 21);
-    let mut hash = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let mut hasher = Sha1::new();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let n = body.read(buf)?;
         if n == 0 {
             break;
         }
-        hash.update(&buf[..n]);
+        hasher.update(&buf[..n]);
     }
     let mut tail = [0; 21];
     file.read_exact(&mut tail)?;
     ensure!(
-        tail[0] == 0 && hash.finish().as_ref() == &tail[1..],
+        tail[0] == 0 && hasher.finalize().as_slice() == &tail[1..],
         "Missing or invalid local PBO checksum"
     );
     Ok(())
 }
-fn check_dir(
-    dir: &Path,
-    manifest: Option<&Path>,
-    id: Option<u64>,
-    force: bool,
-    stats: &Stats,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> Result<()> {
-    let mut expected = HashSet::new();
-    let mut save = None;
-    if let Some(file) = manifest {
-        let bytes = fs::read(file)
-            .with_context(|| format!("Steam manifest missing at {}", file.display()))?;
-        let mid = id.context("Missing manifest ID")?;
-        let data = payload(&bytes, mid)?;
-        let mut index = Index::load(mid, force);
-        for m in data.files {
-            if m.flags & 64 != 0 {
-                continue;
-            }
-            let name = Path::new(&m.name);
-            ensure!(
-                !m.name.contains(':')
-                    && name.components().all(|c| matches!(c, Component::Normal(_))),
-                "Unsafe manifest path"
-            );
-            let path = dir.join(name);
-            if check_file(&path, &m, buf, cancel, &mut index).with_context(|| m.name.clone())? {
-                stats.reused.fetch_add(1, Ordering::Relaxed);
-            } else {
-                stats.hashed.fetch_add(1, Ordering::Relaxed);
-                stats.bytes.fetch_add(m.size, Ordering::Relaxed);
-            }
-            expected.insert(m.name.replace('/', "\\").to_lowercase());
-        }
-        ensure!(!expected.is_empty(), "Empty manifest");
-        save = Some(index);
-    }
-    let mut count = 0;
-    for entry in fs::read_dir(dir.join("addons")).context("Missing addons folder")? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
-        {
-            if manifest.is_some() {
-                ensure!(
-                    expected.contains(&path.strip_prefix(dir)?.to_string_lossy().to_lowercase()),
-                    "Unexpected addon {}",
-                    path.display()
-                );
-            } else {
-                check_local(&path, buf, cancel).with_context(|| path.display().to_string())?;
-            }
-            count += 1;
-        }
-    }
-    ensure!(count != 0, "No addon PBOs found");
-    if let Some(index) = save {
-        index.save();
-    }
-    Ok(())
-}
+
 #[derive(Debug)]
 pub struct FailedWorkshop(pub Vec<u64>);
 impl std::fmt::Display for FailedWorkshop {
@@ -266,8 +227,41 @@ pub struct Item {
     pub folder: PathBuf,
     pub workshop: Option<u64>,
 }
-// Steam downloads and bounded hash workers overlap. No launch result is
-// returned until all workers finish and the installed manifest IDs still match.
+
+struct ModTracker {
+    workshop: Option<u64>,
+    folder: PathBuf,
+    manifest_id: Option<u64>,
+    remaining: AtomicUsize,
+    failed: AtomicBool,
+    previous: Option<Arc<Records>>,
+    next_records: Mutex<Records>,
+}
+
+enum FileJob {
+    Workshop {
+        tracker: Arc<ModTracker>,
+        path: PathBuf,
+        mapping: Mapping,
+    },
+    Local {
+        tracker: Arc<ModTracker>,
+        path: PathBuf,
+    },
+}
+
+fn worker_count(item_count: usize) -> usize {
+    if item_count == 0 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cpus.clamp(4, 12)
+}
+
+// Steam downloads and file-level SHA-NI hash workers overlap. No launch result
+// is returned until all workers finish and the installed manifest IDs still match.
 pub fn verify(
     count: usize,
     cancel: &AtomicBool,
@@ -275,56 +269,102 @@ pub fn verify(
     force: bool,
     produce: impl FnOnce(&mut dyn FnMut(Item) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
-    use std::sync::{mpsc, Mutex};
+    let wall_start = std::time::Instant::now();
     let mut indices: HashMap<PathBuf, (std::time::SystemTime, HashMap<u64, u64>)> = HashMap::new();
     let mut used: HashMap<PathBuf, Vec<(u64, u64)>> = HashMap::new();
     let depot = depot();
     let stats = Stats::default();
-    let (tx, rx) = mpsc::sync_channel::<(Item, Option<(PathBuf, u64)>)>(16);
+    let db = Mutex::new(VerifiedDb::load(force));
+    let failed: Mutex<Vec<(u64, anyhow::Error)>> = Mutex::new(Vec::new());
+    let local_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    let (tx, rx) = mpsc::channel::<FileJob>();
     let rx = Mutex::new(rx);
-    // Finish the pass to request all damaged Workshop items together. Never
-    // classify cancellations, local files or failed transfers as repairable.
-    let failed = Mutex::new(Vec::new());
-    std::thread::scope(|scope| -> Result<()> {
-        let mut workers = vec![];
-        for _ in 0..count.min(4) {
-            workers.push(scope.spawn(|| -> Result<()> {
-                let mut buf = vec![0; 512 * 1024];
+    let n_workers = worker_count(count);
+
+    let produce_result = std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            workers.push(scope.spawn(|| {
+                let mut buf = vec![0u8; HASH_BUF_SIZE];
                 loop {
                     let next = { rx.lock().unwrap().recv() };
-                    let Ok((item, m)) = next else { break };
+                    let Ok(job) = next else { break };
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let result = check_dir(
-                        &item.folder,
-                        m.as_ref().map(|x| x.0.as_path()),
-                        m.as_ref().map(|x| x.1),
-                        force,
-                        &stats,
-                        &mut buf,
-                        cancel,
-                    );
-                    if let Err(e) = result {
-                        if let Some(id) = item.workshop {
-                            failed.lock().unwrap().push((id, e));
-                            continue;
+                    let tracker = match &job {
+                        FileJob::Workshop { tracker, .. } | FileJob::Local { tracker, .. } => {
+                            tracker.clone()
                         }
-                        if cancel.swap(true, Ordering::Relaxed) {
-                            break;
-                        }
-                        return Err(e).with_context(|| {
-                            format!("Verification failed for {}", item.folder.display())
-                        });
+                    };
+                    if tracker.failed.load(Ordering::Relaxed) {
+                        complete_file(&tracker, done, &db);
+                        continue;
                     }
-                    done.fetch_add(1, Ordering::Relaxed);
+                    let res = match job {
+                        FileJob::Workshop {
+                            path, mapping, ..
+                        } => {
+                            let prev = tracker.previous.as_deref();
+                            match check_single_file(&path, &mapping, &mut buf, cancel, prev)
+                                .with_context(|| mapping.name.clone())
+                            {
+                                Ok((reused, rev)) => {
+                                    if reused {
+                                        stats.reused.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        stats.hashed.fetch_add(1, Ordering::Relaxed);
+                                        stats.bytes.fetch_add(mapping.size, Ordering::Relaxed);
+                                    }
+                                    if let Some(r) = rev {
+                                        tracker.next_records.lock().unwrap().insert(mapping.name, r);
+                                    }
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        FileJob::Local { path, .. } => {
+                            let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            match check_local(&path, &mut buf, cancel)
+                                .with_context(|| path.display().to_string())
+                            {
+                                Ok(()) => {
+                                    stats.hashed.fetch_add(1, Ordering::Relaxed);
+                                    stats.bytes.fetch_add(len, Ordering::Relaxed);
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    if let Err(e) = res {
+                        tracker.failed.store(true, Ordering::Relaxed);
+                        if let Some(id) = tracker.workshop {
+                            let mut guard = failed.lock().unwrap();
+                            if !guard.iter().any(|(existing, _)| *existing == id) {
+                                guard.push((id, e));
+                            }
+                        } else {
+                            let mut err = local_err.lock().unwrap();
+                            if err.is_none() {
+                                *err = Some(e.context(format!(
+                                    "Verification failed for {}",
+                                    tracker.folder.display()
+                                )));
+                            }
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    complete_file(&tracker, done, &db);
                 }
-                Ok(())
             }));
         }
-        let result = produce(&mut |item| {
+
+        let res = produce(&mut |item| {
             ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-            let manifest = if let Some(id) = item.workshop {
+            if let Some(id) = item.workshop {
                 let root = item
                     .folder
                     .ancestors()
@@ -352,7 +392,7 @@ pub fn verify(
                     .context("Missing Steam root")?
                     .join("depotcache")
                     .join(&filename);
-                let path = if local.exists() {
+                let manifest_path = if local.exists() {
                     local
                 } else {
                     depot
@@ -360,35 +400,139 @@ pub fn verify(
                         .context("Missing Steam depot cache")?
                         .join(filename)
                 };
-                Some((path, mid))
-            } else {
-                None
-            };
 
-            let mut task = (item, manifest);
-            loop {
-                match tx.try_send(task) {
-                    Ok(()) => return Ok(()),
-                    Err(mpsc::TrySendError::Full(t)) => {
-                        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-                        task = t;
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                let prepare_mod = (|| -> Result<Vec<(PathBuf, Mapping)>> {
+                    let bytes = fs::read(&manifest_path).with_context(|| {
+                        format!("Steam manifest missing at {}", manifest_path.display())
+                    })?;
+                    let data = payload(&bytes, mid)?;
+                    let mut files = Vec::with_capacity(data.files.len());
+                    let mut expected = HashSet::with_capacity(data.files.len());
+                    for m in data.files {
+                        if m.flags & 64 != 0 {
+                            continue;
+                        }
+                        let name = Path::new(&m.name);
+                        ensure!(
+                            !m.name.contains(':')
+                                && name.components().all(|c| matches!(c, Component::Normal(_))),
+                            "Unsafe manifest path"
+                        );
+                        expected.insert(m.name.replace('/', "\\").to_lowercase());
+                        let path = item.folder.join(name);
+                        files.push((path, m));
                     }
-                    Err(_) => anyhow::bail!("Verification queue closed"),
+                    ensure!(!expected.is_empty(), "Empty manifest");
+                    let mut pbo_count = 0;
+                    for entry in fs::read_dir(item.folder.join("addons"))
+                        .context("Missing addons folder")?
+                    {
+                        let path = entry?.path();
+                        if path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
+                        {
+                            ensure!(
+                                expected.contains(
+                                    &path
+                                        .strip_prefix(&item.folder)?
+                                        .to_string_lossy()
+                                        .to_lowercase()
+                                ),
+                                "Unexpected addon {}",
+                                path.display()
+                            );
+                            pbo_count += 1;
+                        }
+                    }
+                    ensure!(pbo_count != 0, "No addon PBOs found");
+                    // LPT scheduling: largest files first to minimize tail stragglers.
+                    files.sort_unstable_by_key(|(_, m)| std::cmp::Reverse(m.size));
+                    Ok(files)
+                })();
+
+                match prepare_mod {
+                    Ok(files) => {
+                        let prev = db
+                            .lock()
+                            .unwrap()
+                            .records_for(mid, force)
+                            .map(|r| Arc::new(r.clone()));
+                        let tracker = Arc::new(ModTracker {
+                            workshop: Some(id),
+                            folder: item.folder,
+                            manifest_id: Some(mid),
+                            remaining: AtomicUsize::new(files.len()),
+                            failed: AtomicBool::new(false),
+                            previous: prev,
+                            next_records: Mutex::new(FxHashMap::with_capacity_and_hasher(
+                                files.len(),
+                                Default::default(),
+                            )),
+                        });
+                        for (path, mapping) in files {
+                            let _ = tx.send(FileJob::Workshop {
+                                tracker: tracker.clone(),
+                                path,
+                                mapping,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let mut guard = failed.lock().unwrap();
+                        if !guard.iter().any(|(existing, _)| *existing == id) {
+                            guard.push((id, e));
+                        }
+                    }
+                }
+            } else {
+                let mut pbos = Vec::new();
+                for entry in
+                    fs::read_dir(item.folder.join("addons")).context("Missing addons folder")?
+                {
+                    let path = entry?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pbo"))
+                    {
+                        pbos.push(path);
+                    }
+                }
+                ensure!(!pbos.is_empty(), "No addon PBOs found");
+                let tracker = Arc::new(ModTracker {
+                    workshop: None,
+                    folder: item.folder,
+                    manifest_id: None,
+                    remaining: AtomicUsize::new(pbos.len()),
+                    failed: AtomicBool::new(false),
+                    previous: None,
+                    next_records: Mutex::new(FxHashMap::default()),
+                });
+                for path in pbos {
+                    let _ = tx.send(FileJob::Local {
+                        tracker: tracker.clone(),
+                        path,
+                    });
                 }
             }
+            Ok(())
         });
+
         drop(tx);
-        if result.is_err() {
+        if res.is_err() {
             cancel.store(true, Ordering::Relaxed);
         }
-        for worker in workers {
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("Verification worker failed"))??;
+        for w in workers {
+            w.join()
+                .map_err(|_| anyhow::anyhow!("Verification worker failed"))?;
         }
-        result
-    })?;
+        res
+    });
+
+    produce_result?;
+    if let Some(err) = local_err.into_inner().unwrap() {
+        return Err(err);
+    }
     let failed = failed.into_inner().unwrap();
     if !cancel.load(Ordering::Relaxed) && !failed.is_empty() {
         let ids = failed.iter().map(|(id, _)| *id).collect();
@@ -412,11 +556,20 @@ pub fn verify(
             );
         }
     }
+    db.into_inner().unwrap().save_if_dirty();
+
+    let hashed_bytes = stats.bytes.load(Ordering::Relaxed);
+    let elapsed_us = wall_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    if hashed_bytes > 0 {
+        crate::perf::record_hash(hashed_bytes, elapsed_us);
+    }
     let report = format!(
-        "Workshop verification: {} unchanged files, fresh checks: {} ({} bytes)",
+        "Workshop verification: {} unchanged files, fresh checks: {} ({} bytes) in {:?} ({} workers)",
         stats.reused.load(Ordering::Relaxed),
         stats.hashed.load(Ordering::Relaxed),
-        stats.bytes.load(Ordering::Relaxed)
+        hashed_bytes,
+        wall_start.elapsed(),
+        n_workers,
     );
     tracing::info!("{report}");
     #[cfg(test)]
@@ -424,9 +577,31 @@ pub fn verify(
     Ok(())
 }
 
+fn complete_file(tracker: &Arc<ModTracker>, done: &AtomicUsize, db: &Mutex<VerifiedDb>) {
+    if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if !tracker.failed.load(Ordering::Relaxed) {
+            if let Some(mid) = tracker.manifest_id {
+                let next = std::mem::take(&mut *tracker.next_records.lock().unwrap());
+                db.lock().unwrap().update_manifest(mid, next);
+            }
+            done.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::digest;
+
+    #[test]
+    fn sha1_crate_matches_ring() {
+        let sample = b"DayZ ultra performance SHA-NI check payload 1234567890!";
+        let r = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, sample);
+        let s = Sha1::digest(sample);
+        assert_eq!(s.as_slice(), r.as_ref());
+    }
+
     #[test]
     fn handles_brief_index_replacement() {
         let mut attempts = 0;
@@ -441,13 +616,14 @@ mod tests {
         assert_eq!(value, 42);
         assert_eq!(attempts, 2);
     }
+
     #[test]
     fn local_pbo_damage_is_rejected() {
         let path = std::env::temp_dir().join(format!("local-dayz-{}.pbo", std::process::id()));
         let mut data = vec![1; 64];
-        let hash = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &data);
+        let hash = Sha1::digest(&data);
         data.push(0);
-        data.extend_from_slice(hash.as_ref());
+        data.extend_from_slice(hash.as_slice());
         std::fs::write(&path, &data).unwrap();
         let check = || check_local(&path, &mut [0; 16], &AtomicBool::new(false));
         check().unwrap();
@@ -456,32 +632,46 @@ mod tests {
         assert!(check().is_err());
         std::fs::remove_file(path).unwrap();
     }
+
     #[test]
     fn same_length_corruption_fails() {
         let path = std::env::temp_dir().join(format!("dayz-check-{}.test", std::process::id()));
         let m = Mapping {
             size: 5,
-            sha: digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, b"valid")
-                .as_ref()
-                .to_vec(),
+            sha: Sha1::digest(b"valid").to_vec(),
             ..Default::default()
-        };
-        let check = |index: &mut Index, m: &Mapping| {
-            check_file(&path, m, &mut [0; 1024], &AtomicBool::new(false), index)
         };
         fs::write(&path, b"valid").unwrap();
         let time = fs::metadata(&path).unwrap().modified().unwrap();
-        let mut index = Index::default();
-        assert!(!check(&mut index, &m).unwrap());
-        let mut index = index.next_run();
-        // A volume without usable USNs must always fall back to hashing.
-        let supports_revision = Revision::read(&fs::File::open(&path).unwrap(), &m).is_some();
-        assert_eq!(check(&mut index, &m).unwrap(), supports_revision);
+        let (reused1, rev1) =
+            check_single_file(&path, &m, &mut [0; 1024], &AtomicBool::new(false), None).unwrap();
+        assert!(!reused1);
+        let supports_revision = rev1.is_some();
+        let mut prev = Records::default();
+        if let Some(r) = rev1 {
+            prev.insert(m.name.clone(), r);
+        }
+        let (reused2, _) = check_single_file(
+            &path,
+            &m,
+            &mut [0; 1024],
+            &AtomicBool::new(false),
+            Some(&prev),
+        )
+        .unwrap();
+        assert_eq!(reused2, supports_revision);
         let other = Mapping {
             sha: vec![1; 20],
             ..m.clone()
         };
-        assert!(check(&mut index, &other).is_err());
+        assert!(check_single_file(
+            &path,
+            &other,
+            &mut [0; 1024],
+            &AtomicBool::new(false),
+            Some(&prev)
+        )
+        .is_err());
         fs::write(&path, b"wrong").unwrap();
         fs::File::options()
             .write(true)
@@ -489,13 +679,35 @@ mod tests {
             .unwrap()
             .set_modified(time)
             .unwrap();
-        assert!(check(&mut index, &m).is_err());
+        assert!(check_single_file(
+            &path,
+            &m,
+            &mut [0; 1024],
+            &AtomicBool::new(false),
+            Some(&prev)
+        )
+        .is_err());
         fs::remove_file(&path).unwrap();
-        assert!(check(&mut index, &m).is_err());
+        assert!(check_single_file(
+            &path,
+            &m,
+            &mut [0; 1024],
+            &AtomicBool::new(false),
+            Some(&prev)
+        )
+        .is_err());
         fs::write(&path, b"other").unwrap();
-        assert!(check(&mut index, &m).is_err());
+        assert!(check_single_file(
+            &path,
+            &m,
+            &mut [0; 1024],
+            &AtomicBool::new(false),
+            Some(&prev)
+        )
+        .is_err());
         fs::remove_file(&path).unwrap();
     }
+
     #[test]
     #[ignore = "Reads every local DayZ Workshop file"]
     fn entire_installed_library() -> Result<()> {

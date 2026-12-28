@@ -1,24 +1,36 @@
 //! Indexed server lists. A tab switch only transfers ownership of the row buffer.
 //! Incoming results update their previous slot so selection and scrolling stay stable.
 use super::{browser::ServerList, *};
-use std::{collections::HashMap, net::Ipv4Addr, time::Instant};
+use rustc_hash::FxHashMap;
+use std::time::Instant;
 
 pub const PUBLIC: [ServerList; 2] = [ServerList::Official, ServerList::Community];
-type Key = (Ipv4Addr, u32);
+type Key = (u32, u16);
+
+#[inline]
 fn key(s: &ServerRow) -> Option<Key> {
-    Some((s.ip.parse().ok()?, s.port))
+    let ip = if s.indexed {
+        s.index.ip_u32
+    } else {
+        u32::from(s.ip.parse::<std::net::Ipv4Addr>().ok()?)
+    };
+    if ip == 0 {
+        return None;
+    }
+    Some((ip, s.port.min(u16::MAX as u32) as u16))
 }
 
 #[derive(Default)]
 pub(super) struct Catalog {
     pub parked: Vec<ServerRow>,
-    slots: HashMap<Key, usize>,
+    slots: FxHashMap<Key, usize>,
     updated: Vec<bool>,
     pub received: usize,
     pub started: Option<Instant>,
     pub completed: Option<Instant>,
     pub ready: bool,
 }
+
 impl Catalog {
     pub fn begin(&mut self) {
         self.started = Some(Instant::now());
@@ -34,7 +46,8 @@ impl Catalog {
         self.completed
             .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
     }
-    pub fn insert(&mut self, rows: &mut Vec<ServerRow>, row: ServerRow, live: bool) {
+    pub fn insert(&mut self, rows: &mut Vec<ServerRow>, mut row: ServerRow, live: bool) {
+        row.ensure_index();
         let Some(key) = key(&row) else { return };
         let idx = if let Some(&i) = self.slots.get(&key) {
             if !live {
@@ -80,50 +93,55 @@ impl Catalog {
     }
     pub fn load(list: ServerList) -> Self {
         let mut book = Self::default();
-        let mut rows = vec![];
-        for row in list.cached_servers() {
-            book.insert(&mut rows, row, false);
+        let rows = list.cached_servers();
+        book.slots.reserve(rows.len());
+        book.updated.reserve(rows.len());
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            book.insert(&mut out, row, false);
         }
-        book.parked = rows;
+        book.parked = out;
         book.ready = true;
         book
     }
 }
+
 impl LauncherApp {
     pub(super) fn preload_servers(&mut self) {
         for list in PUBLIC {
             if self.offline() {
                 self.steam.catalogs.insert(list, Catalog::load(list));
             } else {
-                let ctx = self.ui_context.clone();
                 let tx = self.tx.clone();
-                std::thread::spawn(move || {
-                    let now = Instant::now();
-                    let book = Catalog::load(list);
-                    tracing::info!(
-                        "{list:?} cache: {} names indexed in {:?}",
-                        book.parked.len(),
-                        now.elapsed()
-                    );
-                    let _ = tx.send(GuiEvent::Cached(list, book));
-                    ctx.request_repaint();
-                });
+                std::thread::Builder::new()
+                    .name(format!("catalog-{list:?}"))
+                    .spawn(move || {
+                        let now = Instant::now();
+                        let book = Catalog::load(list);
+                        tracing::info!(
+                            "{list:?} cache: {} names indexed in {:?}",
+                            book.parked.len(),
+                            now.elapsed()
+                        );
+                        let _ = tx.send(GuiEvent::Cached(list, book));
+                    })
+                    .ok();
             }
         }
     }
     pub(super) fn install_catalog(&mut self, list: ServerList, mut book: Catalog) {
         if self.tab == list {
             for row in &mut book.parked {
-                row.fav = self
-                    .browser
-                    .favorites
-                    .iter()
-                    .any(|f| f.ip == row.ip && f.port == row.port)
+                row.fav = self.browser.is_fav(row);
             }
             std::mem::swap(&mut book.parked, &mut self.servers);
+            self.browser.bump_rev();
         }
         self.steam.catalogs.insert(list, book);
-        if self.page == Page::Servers {
+        if self.steam.catalogs.len() >= PUBLIC.len() {
+            crate::perf::mark(&crate::perf::CATALOGS_READY_MS);
+        }
+        if self.page == Page::Servers && self.steam.client.is_some() {
             self.warm_lists(false);
         }
     }
@@ -137,12 +155,10 @@ impl LauncherApp {
         let book = self.steam.catalogs.entry(list).or_default();
         if self.tab == list {
             self.steam.live = true;
-            row.fav = self
-                .browser
-                .favorites
-                .iter()
-                .any(|f| f.ip == row.ip && f.port == row.port);
+            row.ensure_index();
+            row.fav = self.browser.is_fav(&row);
             book.insert(&mut self.servers, row, true);
+            self.browser.bump_rev();
         } else {
             let mut rows = std::mem::take(&mut book.parked);
             book.insert(&mut rows, row, true);
@@ -180,6 +196,7 @@ impl LauncherApp {
         if active {
             self.servers = rows;
             self.selected = selected;
+            self.browser.bump_rev();
             self.steam.fetching = false;
             self.steam.live = book.received != 0;
             if !self.steam.live {
@@ -195,6 +212,7 @@ impl LauncherApp {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,15 +271,37 @@ mod tests {
             let load = started.elapsed();
             let n = book.parked.len();
             assert!(n > 100);
-            let browser = browser::Browser::default();
-            let mut rows = Vec::new();
+            let mut browser = browser::Browser::default();
+            let mut rows = std::mem::take(&mut book.parked);
+            // Measure cold filter+sort pass
+            browser.order = 1; // ping sort
+            browser.criteria[2] = "ch".into(); // map substring
+            let t_filter = Instant::now();
+            let mut count = 0;
+            for _ in 0..100 {
+                count = std::hint::black_box(browser.visible(&rows, "a")).len();
+            }
+            let filter_sort_avg = t_filter.elapsed() / 100;
+            // Measure cached frame lookup
+            let _ = browser.visible_cached(&rows, "a", list);
+            let t_cached = Instant::now();
+            for _ in 0..10_000 {
+                std::hint::black_box(browser.visible_cached(&rows, "a", list));
+            }
+            let cached_avg = t_cached.elapsed() / 10_000;
+            // Restore unfiltered swap check
+            browser.order = 0;
+            browser.criteria[2].clear();
             let timer = Instant::now();
             for _ in 0..1000 {
                 std::mem::swap(&mut rows, &mut book.parked);
-                std::hint::black_box(browser.visible(&rows, ""));
+                std::hint::black_box(browser.visible(&book.parked, ""));
                 std::mem::swap(&mut rows, &mut book.parked);
             }
-            println!("{list:?}: {n} indexed rows. Cold disk and index {load:?}. Warm buffer swap and unfiltered indices {:?} per pass",timer.elapsed()/1000);
+            println!(
+                "{list:?}: {n} indexed rows. Cold disk+index {load:?}. Filter+sort ({count} hits) {filter_sort_avg:?}/pass. Cached hit {cached_avg:?}/pass. Unfiltered {:?}",
+                timer.elapsed() / 1000
+            );
         }
     }
 }

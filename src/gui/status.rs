@@ -1,26 +1,44 @@
-//! Read-only status for the footer. Fall back to local counts when Steam's
-//! session, Workshop or launcher state isn't available.
+//! Read-only status for the footer. Runs completely off the UI thread and
+//! refreshes at most once every 15 seconds.
 use std::{
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 #[derive(Default)]
 pub(super) struct SteamStatus {
     checked: Option<Instant>,
-    message: Option<&'static str>,
+    inflight: Arc<AtomicBool>,
+    message: Arc<Mutex<Option<&'static str>>>,
 }
 impl SteamStatus {
     pub fn message(&mut self) -> Option<&'static str> {
         if self
             .checked
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+            && !self.inflight.swap(true, Relaxed)
         {
-            self.message = read_status();
             self.checked = Some(Instant::now());
+            let inflight = self.inflight.clone();
+            let message = self.message.clone();
+            std::thread::Builder::new()
+                .name("steam-status".into())
+                .spawn(move || {
+                    crate::winproc::set_below_normal_priority();
+                    let next = read_status();
+                    if let Ok(mut guard) = message.lock() {
+                        *guard = next;
+                    }
+                    inflight.store(false, Relaxed);
+                })
+                .ok();
         }
-        self.message
+        self.message.lock().ok().and_then(|g| *g)
     }
 }
 

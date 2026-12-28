@@ -10,11 +10,13 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
-- **Start browsing sooner.** Official and Community servers refresh together. You can search the last list while fresh player counts and ping come in.
-- **Spend less time checking mods.** The launcher checks Steam for updates every time you play. It remembers which files passed last time, so it can skip rereading unchanged files.
+- **Much faster live server browsing.** Official and Community servers load together and fill in almost immediately, with a tunable **Server refresh speed** option under **Options → Performance & Network**. You can also search and sort your saved list while fresh player counts and ping come in.
+- **Instant search and sorting across ~10,000 servers.** Typing in the search bar or sorting by ping, map, or players feels instant with zero stutter.
+- **Even faster mod checks on Join.** The launcher checks Steam for updates every time you play, remembers unchanged files in a compact single cache, and can start checking a server's mods in the background while you look at its details—so clicking **Join** gets you into DayZ fast.
 - **Bring a long mod list.** Save Workshop links in a text file and choose **Mods → Preset → Import**. The launcher keeps the order, skips duplicates and has no fixed mod count. DayZ and individual servers can still have limits.
 - **Get help with missing mods.** If a server sends only part of its list, the launcher can look for a match in a setup you used before. You can review suggested mods or import a list from the server owner.
 - **Choose what Steam downloads.** The launcher asks before subscribing to new mods by default. You can turn on automatic subscriptions under **Options → One-click join**. This applies to every server and can start large downloads.
+- **Optional live Performance HUD.** Press **Ctrl+Shift+P** (or turn it on in **Options → Performance & Network**) to see frame rate, memory usage, and refresh activity while using the launcher. It stays hidden by default.
 
 ## How to play
 
@@ -53,22 +55,26 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 ## Benchmarks
 
-**How long until you have 1,000 live Community servers to browse?** On my PC, vanilla took **15.02 seconds** and DayZ Rust Launcher took **4.47 seconds**. That’s about 10.5 seconds less waiting.
+**How long until you have 1,000 live Community servers to browse?** On my PC, the official DayZ launcher took **15.02 seconds**, v0.1.0 took **4.47 seconds**, and **v0.2.0 took 1.61 seconds on average** (fastest run: **1.28 seconds**). That’s about **13.4 seconds less waiting** than vanilla.
 
-| What I timed | Vanilla | DayZ Rust Launcher |
-|---|---:|---:|
-| First 100 Official servers | 4.51 s | **2.51 s** |
-| First 250 Official servers | 6.51 s | **4.35 s** |
-| First 100 Community servers | 2.51 s | **1.69 s** |
-| First 1,000 Community servers | 15.02 s | **4.47 s** |
+| What I timed | Vanilla | Rust v0.1.0 | Rust v0.2.0 |
+|---|---:|---:|---:|
+| First 100 Official servers | 4.51 s | 2.51 s | **1.68 s** (best 1.11 s) |
+| First 250 Official servers | 6.51 s | 4.35 s | **1.99 s** (best 1.44 s) |
+| First 100 Community servers | 2.51 s | 1.69 s | **0.92 s** (best 0.68 s) |
+| First 1,000 Community servers | 15.02 s | 4.47 s | **1.61 s** (best 1.28 s) |
+| Full ~9,600 Community refresh | — | 26.82 s | **7.73 s** (best 6.92 s) |
+| Opening the launcher (responding window) | 0.90 s | 0.46 s | **0.47 s** (0.44 s)* |
+| Checking 80 installed mods (unchanged) | — | 0.25 s | **0.20 s** (**0.03 s** after preview) |
+| Full disk scan of installed Workshop mods | — | 15.72 s (31 GB) | **12.94 s (54 GB)** |
 
-I refreshed both tabs together on the same PC and connection. I timed how long it took to get fresh server names, before drawing them on screen. Vanilla asks for more details up front. My launcher can show a name before checking which mods you need.
+*I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-These are the median times from four of six side-by-side tests. In the other two, vanilla got no Official names and Rust got no Community names. I left those attempts out of the times above and included them in the [full results](docs/technical-guide.md#individual-runs).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle).
+- **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
+- **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 
-**Opening the launcher** took **0.90 seconds** for vanilla and **0.46 seconds** for Rust across four tests each. That’s when the window first responded, while server names could still be loading.
-
-**Checking installed mods in DayZ Rust Launcher** took **15.72 seconds** for the first full check of 80 mods (31 GB) and **0.25 seconds** on a typical repeat with nothing changed. I don’t have a matching vanilla mod check. Downloads and loading into DayZ take extra time.
+\*In the v0.2.0 paired startup runs on this PC, vanilla averaged **0.98 s** and Rust v0.2.0 averaged **0.47 s** (`0.44 s` in the preceding run).
 
 [See every run and how I tested](docs/technical-guide.md#benchmark-details).
 

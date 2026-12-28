@@ -1,7 +1,10 @@
 //! Live server browser and join review. Endpoints belong in details and search.
 use super::typography::DisplayText;
+#[cfg(test)]
 use std::net::UdpSocket;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Instant;
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -19,6 +22,10 @@ pub struct ServerRow {
     pub query: String,
     pub tags: String,
     pub version: String,
+    #[serde(skip)]
+    pub index: super::browser::RowIndex,
+    #[serde(skip)]
+    pub indexed: bool,
 }
 
 /// Load ip:port list from %LOCALAPPDATA%\DayZ Launcher\<file> (same cache the
@@ -75,9 +82,12 @@ impl ServerRow {
 
 /// Existing first-page detail lookup. A known Steam query port takes
 /// precedence over the game port fallback used for the two-column cache.
+#[cfg(test)]
 type Info = (String, String, u32, u32, u32);
+#[cfg(test)]
 const INFO_REQUEST: &[u8] = b"\xff\xff\xff\xffTSource Engine Query\0";
 
+#[cfg(test)]
 fn parse_info(packet: &[u8], ping: u32) -> Option<Info> {
     let body = packet.strip_prefix(b"\xff\xff\xff\xffI")?.get(1..)?;
     let mut fields = body.splitn(5, |&b| b == 0);
@@ -98,6 +108,7 @@ fn parse_info(packet: &[u8], ping: u32) -> Option<Info> {
     ))
 }
 
+#[cfg(test)]
 fn a2s_once(ip: &str, port: u16) -> Option<Info> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.set_read_timeout(Some(Duration::from_millis(1200)))
@@ -211,7 +222,10 @@ fn row(
     i: usize,
     app_selected: &mut Option<usize>,
     open: &mut bool,
+    icons: &Icons,
+    buf: &mut String,
 ) -> (bool, bool) {
+    use std::fmt::Write;
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let c = r.center().y;
     let end = r.right();
@@ -226,49 +240,34 @@ fn row(
     }
     let star = rect(247., c - 9., 18., 18.);
     if s.fav {
-        icon(
-            ui,
-            "favorite",
-            crate::gui::art::get("favorite.png"),
-            star,
-            WHITE,
-        );
+        draw_icon(ui, icons.favorite.as_ref(), star, WHITE);
     } else {
-        icon(
-            ui,
-            "empty-star",
-            crate::gui::art::get("not_favorite.png"),
-            star,
-            Color32::from_gray(78),
-        );
+        draw_icon(ui, icons.empty_star.as_ref(), star, Color32::from_gray(78));
     }
     let toggled = hit(ui, star.expand(5.), ("star", i)).clicked();
     if toggled {
         s.fav = !s.fav;
     }
     let tint = |yes| if yes { WHITE } else { Color32::from_gray(63) };
-    icon(
-        ui,
-        "lock",
-        crate::gui::art::get("password.png"),
-        rect(280., c - 8., 18., 18.),
-        tint(s.locked),
-    );
-    icon(
-        ui,
-        "modded",
-        crate::gui::art::get("modded.png"),
-        rect(311., c - 8., 18., 18.),
-        tint(s.tags.split(',').any(|tag| tag == "mod")),
-    );
-    icon(
-        ui,
-        "be",
-        crate::gui::art::get("serverbrowser_battleye.png"),
-        rect(341., c - 8., 18., 18.),
-        tint(s.tags.contains("battleye")),
-    );
-    let status = if s.display_name().is_some() {
+    let (is_mod, is_be, valid_name, day_opt) = if s.indexed {
+        (
+            s.index.has(browser::FLAG_MODDED),
+            s.index.has(browser::FLAG_BATTLEYE),
+            s.index.has(browser::FLAG_VALID_NAME),
+            s.index.day(),
+        )
+    } else {
+        (
+            s.tags.split(',').any(|tag| tag == "mod"),
+            s.tags.contains("battleye"),
+            s.display_name().is_some(),
+            s.day(),
+        )
+    };
+    draw_icon(ui, icons.lock.as_ref(), rect(280., c - 8., 18., 18.), tint(s.locked));
+    draw_icon(ui, icons.modded.as_ref(), rect(311., c - 8., 18., 18.), tint(is_mod));
+    draw_icon(ui, icons.be.as_ref(), rect(341., c - 8., 18., 18.), tint(is_be));
+    let status = if valid_name {
         Color32::from_rgb(0, 255, 170)
     } else {
         MUTED
@@ -297,34 +296,33 @@ fn row(
         );
     };
     center(465., &s.map, TEXT);
-    if let Some(day) = s.day() {
+    if let Some(day) = day_opt {
         let time = rect(end - 376., c - 9., 18., 18.);
         if day {
-            icon(
-                ui,
-                "day",
-                crate::gui::art::get("day_slow.png"),
-                time,
-                TEXT,
-            );
+            draw_icon(ui, icons.day.as_ref(), time, TEXT);
         } else {
-            icon(
-                ui,
-                "night",
-                crate::gui::art::get("night_slow.png"),
-                time,
-                TEXT,
-            );
+            draw_icon(ui, icons.night.as_ref(), time, TEXT);
         }
     }
-    let num = |n: Option<u32>| n.map(|v| v.to_string()).unwrap_or_else(|| "–".into());
-    center(
-        288.,
-        &format!("{} / {}", num(s.players), num(s.max_players)),
-        TEXT,
-    );
+    buf.clear();
+    match s.players {
+        Some(v) => {
+            let _ = write!(buf, "{v}");
+        }
+        None => buf.push('–'),
+    }
+    buf.push_str(" / ");
+    match s.max_players {
+        Some(v) => {
+            let _ = write!(buf, "{v}");
+        }
+        None => buf.push('–'),
+    }
+    center(288., buf, TEXT);
     if let Some(ping) = s.ping_ms {
-        center(210., &format!("{ping} ms"), ping_color(ping));
+        buf.clear();
+        let _ = write!(buf, "{ping} ms");
+        center(210., buf, ping_color(ping));
     }
     chevron(ui, pos2(end - 31., c), selected, TEXT);
     if res.clicked() || arrow.clicked() {
@@ -1452,13 +1450,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         app.browser.sort = false;
     }
     let refresh = rect(right - 37., 123., 34., 34.);
-    icon(
-        ui,
-        "refresh",
-        crate::gui::art::get("refresh.png"),
-        refresh.shrink(7.),
-        WHITE,
-    );
+    draw_icon(ui, app.icons.refresh.as_ref(), refresh.shrink(7.), WHITE);
     if hit(ui, refresh, "refresh").clicked() {
         if app.tab.public() {
             app.warm_lists(true);
@@ -1466,13 +1458,16 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
             app.tab.refresh(app);
         }
     }
-    let visible = app.browser.visible(&app.servers, &app.search);
+    let visible_len = app
+        .browser
+        .visible_cached(&app.servers, &app.search, app.tab)
+        .len();
     text(ui, right - 200., 140., "Servers:", 14., MUTED);
     text(
         ui,
         right - 136.,
         140.,
-        format!("{} / {}", visible.len(), app.servers.len()),
+        format!("{visible_len} / {}", app.servers.len()),
         14.,
         WHITE,
     );
@@ -1503,10 +1498,9 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     let sort = rect(right - 64., 161., 64., 30.);
     text(ui, right - 54., 175., "Sort", 14., WHITE);
-    icon(
+    draw_icon(
         ui,
-        "sort",
-        crate::gui::art::get("sort.png"),
+        app.icons.sort.as_ref(),
         rect(right - 22., 168., 16., 16.),
         MUTED,
     );
@@ -1516,6 +1510,13 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     let mut join = None;
     let mut fav_changed = false;
+    let visible = {
+        let _ = app
+            .browser
+            .visible_cached(&app.servers, &app.search, app.tab);
+        app.browser.take_cached_visible()
+    };
+    let mut scratch = String::with_capacity(32);
     egui::ScrollArea::vertical()
         .id_source(app.tab)
         .auto_shrink([false, false])
@@ -1576,7 +1577,15 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     break;
                 }
                 let s = &mut app.servers[i];
-                let (toggled, connect) = row(ui, s, i, &mut app.selected, &mut app.browser.mods);
+                let (toggled, connect) = row(
+                    ui,
+                    s,
+                    i,
+                    &mut app.selected,
+                    &mut app.browser.mods,
+                    &app.icons,
+                    &mut scratch,
+                );
                 if toggled {
                     fav_changed = true;
                     app.browser
@@ -1591,11 +1600,14 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
             }
         });
+    app.browser.restore_cached_visible(visible);
     if fav_changed {
+        app.browser.rebuild_fav_set();
         app.save_session();
         if app.tab == ServerList::Favorites {
             app.selected = None;
             app.servers.retain(|s| s.fav);
+            app.browser.bump_rev();
         }
     }
     if let Some(i) = join.filter(|_| !app.browser.mods && !app.direct_open && !fav_changed) {
@@ -1700,44 +1712,36 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
 }
 
-/// Lazy detail fetch for the first 24 unresolved rows, vanilla-style.
+/// Parallel detail fetch via the custom multi-socket UDP A2S engine.
 pub fn kick_detail_fetch(app: &LauncherApp) {
-    let targets: Vec<(String, u32, Option<u16>)> = app
+    let mut items = Vec::new();
+    for s in app
         .servers
         .iter()
         .filter(|s| s.name.is_none() || !s.query.is_empty())
-        .take(24)
-        .map(|s| {
-            (
-                s.ip.clone(),
-                s.port,
-                s.query.rsplit_once(':').and_then(|(_, p)| p.parse().ok()),
-            )
-        })
-        .collect();
-    if targets.is_empty() {
+        .take(64)
+    {
+        let Ok(ip) = s.ip.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(game) = u16::try_from(s.port) else {
+            continue;
+        };
+        let qport = s
+            .query
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .or_else(|| game.checked_add(1))
+            .unwrap_or(game);
+        items.push((u32::from(ip), qport, s.port));
+    }
+    if items.is_empty() {
         return;
     }
-    let tx = app.tx.clone();
-    let ctx = app.ui_context.clone();
-    std::thread::spawn(move || {
-        for (ip, port, query) in targets {
-            let Ok(game) = u16::try_from(port) else {
-                continue;
-            };
-            let result = if let Some(query) = query {
-                a2s_once(&ip, query)
-            } else {
-                game.checked_add(1)
-                    .and_then(|p| a2s_once(&ip, p))
-                    .or_else(|| a2s_once(&ip, game))
-            };
-            if let Some((name, map, players, max, ping)) = result {
-                let _ = tx.send(crate::gui::GuiEvent::ServerDetail(
-                    ip, port, name, map, players, max, ping,
-                ));
-                ctx.request_repaint();
-            }
-        }
-    });
+    app.steam.engine.enqueue_details(
+        0xDEAD_0000_0000_0001u64.wrapping_add(app.steam.generation),
+        items,
+        app.tx.clone(),
+        Some(app.ui_context.clone()),
+    );
 }

@@ -37,6 +37,7 @@ pub(super) fn map_label(map: String) -> String {
 #[derive(Default)]
 pub(super) struct Steam {
     pub client: Option<Client>,
+    pub engine: Arc<a2s_engine::Engine>,
     fast: Vec<live::Refresh>,
     requests: Vec<(ServerList, Arc<Mutex<ServerListRequest>>)>,
     pub generation: u64,
@@ -101,11 +102,26 @@ impl Steam {
         self.client = Some(client.clone());
         Ok(client)
     }
-    fn request(&mut self, list: ServerList, tx: mpsc::Sender<GuiEvent>) -> Result<(), String> {
+    fn request(
+        &mut self,
+        list: ServerList,
+        tx: mpsc::Sender<GuiEvent>,
+        ctx: Option<egui::Context>,
+        speed: NetworkSpeed,
+        seed_endpoints: Vec<(u32, u16)>,
+    ) -> Result<(), String> {
         let client = self.connect()?;
         if list.public() {
-            if let Some(job) = live::Refresh::new(client.clone(), list, self.generation, tx.clone())
-            {
+            if let Some(job) = live::Refresh::new(
+                client.clone(),
+                list,
+                self.generation,
+                self.engine.clone(),
+                tx.clone(),
+                ctx,
+                speed,
+                seed_endpoints,
+            ) {
                 self.fast.push(job);
                 self.streams.insert(list, self.generation);
                 return Ok(());
@@ -144,6 +160,7 @@ impl Steam {
                     locked: item.have_password,
                     tags: item.tags,
                     version: item.server_version.to_string(),
+                    ..Default::default()
                 };
                 if list.public() && row.display_name().is_none() {
                     return;
@@ -182,21 +199,12 @@ impl Steam {
         }
         Ok(())
     }
-    pub fn poll(&mut self, ctx: &egui::Context) -> Vec<(u64, String)> {
+    pub fn poll(&mut self, ctx: &egui::Context, fast_pump: bool) -> Vec<(u64, String)> {
         let Some(client) = self.client.as_ref() else {
             return vec![];
         };
         client.run_callbacks();
-        // The Windows Steam client has a finite socket set shared by both requests.
-        let priority = self.fast.iter().any(live::Refresh::prioritise);
-        let mut used: usize = self.fast.iter().map(live::Refresh::outstanding).sum();
-        self.fast.retain_mut(|r| {
-            used -= r.outstanding();
-            let budget = live::capacity(used, r.is_official(), priority);
-            let done = r.tick(budget);
-            used += r.outstanding();
-            !done
-        });
+        self.fast.retain_mut(|r| !r.tick());
         self.requests.retain(|(_, handle)| {
             let Ok(mut req) = handle.lock() else {
                 return false;
@@ -208,17 +216,19 @@ impl Steam {
                 true
             }
         });
+        let engine_busy = self.engine.is_active();
         let busy = !self.streams.is_empty()
             || !self.requests.is_empty()
             || !self.pending.is_empty()
-            || !self.downloads.is_empty();
-        if busy {
-            ctx.request_repaint_after(Duration::from_millis(if !self.fast.is_empty() {
-                4
-            } else if self.fetching {
-                20
+            || !self.downloads.is_empty()
+            || engine_busy;
+        if busy || fast_pump {
+            ctx.request_repaint_after(Duration::from_millis(if fast_pump || !self.fast.is_empty() {
+                1
+            } else if engine_busy || self.fetching {
+                8
             } else {
-                40
+                25
             }));
         }
         let mut ready = vec![];
@@ -311,10 +321,46 @@ impl Steam {
     }
 }
 impl LauncherApp {
+    fn seed_endpoints(&self, list: ServerList) -> Vec<(u32, u16)> {
+        let mut out = Vec::new();
+        for f in &self.browser.favorites {
+            if f.indexed && f.index.ip_u32 != 0 && f.index.query_port != 0 {
+                out.push((f.index.ip_u32, f.index.query_port));
+            }
+        }
+        let rows = if self.tab == list {
+            self.servers.as_slice()
+        } else {
+            self.steam
+                .catalogs
+                .get(&list)
+                .map(|c| c.parked.as_slice())
+                .unwrap_or(&[])
+        };
+        for r in rows.iter().take(250) {
+            if r.indexed && r.index.ip_u32 != 0 && r.index.query_port != 0 {
+                out.push((r.index.ip_u32, r.index.query_port));
+            }
+        }
+        out
+    }
+
+    pub(super) fn warm_lists_background(&mut self) {
+        if self.offline() || self.safe_mode {
+            return;
+        }
+        self.warm_lists_inner(false, true);
+    }
+
     pub(super) fn warm_lists(&mut self, manual: bool) {
         if self.offline() || self.page != Page::Servers {
             return;
         }
+        self.warm_lists_inner(manual, false);
+    }
+
+    fn warm_lists_inner(&mut self, manual: bool, background: bool) {
+        self.steam.engine.set_speed(self.views.refresh_speed);
         for list in catalog::PUBLIC {
             if self.steam.streams.contains_key(&list) {
                 continue;
@@ -332,10 +378,22 @@ impl LauncherApp {
             {
                 continue;
             }
+            let speed = if background {
+                NetworkSpeed::Safe
+            } else {
+                self.views.refresh_speed
+            };
+            let seed = self.seed_endpoints(list);
             self.steam.sequence = self.steam.sequence.wrapping_add(1);
             let active = self.steam.generation;
             self.steam.generation = self.steam.sequence;
-            let result = self.steam.request(list, self.tx.clone());
+            let result = self.steam.request(
+                list,
+                self.tx.clone(),
+                Some(self.ui_context.clone()),
+                speed,
+                seed,
+            );
             self.steam.generation = active;
             self.steam.catalogs.get_mut(&list).unwrap().begin();
             if let Err(e) = result {
@@ -398,7 +456,13 @@ impl LauncherApp {
             return;
         }
         self.steam.fetching = true;
-        if let Err(e) = self.steam.request(source, self.tx.clone()) {
+        if let Err(e) = self.steam.request(
+            source,
+            self.tx.clone(),
+            Some(self.ui_context.clone()),
+            self.views.refresh_speed,
+            Vec::new(),
+        ) {
             self.steam.fetching = false;
             self.steam.notice = if source.public() && !self.servers.is_empty() {
                 "Steam unavailable · showing cached server names".into()
@@ -520,11 +584,13 @@ mod tests {
         let mut counts = [HashSet::new(), HashSet::new()];
         for list in catalog::PUBLIC {
             steam.generation += 1;
-            steam.request(list, tx.clone()).unwrap();
+            steam
+                .request(list, tx.clone(), None, NetworkSpeed::Fast, Vec::new())
+                .unwrap();
         }
         let mut finished = 0;
         while finished < 2 {
-            steam.poll(&ctx);
+            steam.poll(&ctx, true);
             for ev in rx.try_iter() {
                 match ev {
                     GuiEvent::ListRow(g, row) => {
@@ -556,7 +622,7 @@ mod tests {
                 }
             }
             assert!(start.elapsed() < Duration::from_secs(240));
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert!(counts[0].len() > 200 && counts[1].len() > 9000);
     }
@@ -612,10 +678,10 @@ mod tests {
         anyhow::ensure!(!mods.is_empty(), "No installed subscriptions");
         let ids = mods.iter().map(|m| presets::AddonId::Steam(m.0)).collect();
         let start = std::time::Instant::now();
-        let job = crate::preflight::Job::start(Some(client), game, vec![], ids, vec![])?;
+        let job = crate::preflight::Job::start(Some(client.clone()), game, vec![], ids, vec![], None)?;
         let mut last = std::time::Instant::now();
         loop {
-            steam.poll(&ctx);
+            steam.poll(&ctx, true);
             assert!(steam.download_errors(Some(&job)).is_empty());
             if last.elapsed() > Duration::from_secs(5) {
                 println!("{} after {:?}", job.status(), start.elapsed());
@@ -647,10 +713,56 @@ mod tests {
                     println!("{} installed subscriptions, Steam checks, manifest verification and exact argument order passed in {:?}",mods.len(),start.elapsed());
                     return Ok(());
                 }
-                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(20)),
+                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
                 Err(_) => anyhow::bail!("Worker failed"),
             }
             anyhow::ensure!(start.elapsed() < Duration::from_secs(240), "Timed out");
+        }
+    }
+    #[test]
+    #[ignore = "Measure warm Join after speculative prewarm_versions (simulates Review -> Join)."]
+    fn prewarmed_mod_gate() -> anyhow::Result<()> {
+        let mut steam = Steam::default();
+        let client = steam.connect().map_err(anyhow::Error::msg)?;
+        let ctx = egui::Context::default();
+        let game = crate::locator::GamePaths::locate()?.game_dir;
+        let ugc = client.ugc();
+        let mut mods: Vec<_> = ugc
+            .subscribed_items(false)
+            .into_iter()
+            .filter(|id| {
+                ugc.item_state(*id)
+                    == steamworks::ItemState::INSTALLED | steamworks::ItemState::SUBSCRIBED
+            })
+            .filter_map(|id| ugc.item_install_info(id).map(|info| (id.0, info.folder)))
+            .collect();
+        mods.sort_by_key(|m| m.0);
+        anyhow::ensure!(!mods.is_empty(), "No installed subscriptions");
+        let raw_ids: Vec<u64> = mods.iter().map(|m| m.0).collect();
+        crate::preflight::prewarm_versions(&client, raw_ids);
+        // Pump callbacks for ~600ms as if the user glanced at the Review dialog.
+        let warm_start = std::time::Instant::now();
+        while warm_start.elapsed() < Duration::from_millis(600) {
+            steam.poll(&ctx, true);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let ids = mods.iter().map(|m| presets::AddonId::Steam(m.0)).collect();
+        let start = std::time::Instant::now();
+        let job = crate::preflight::Job::start(Some(client), game, vec![], ids, vec![], None)?;
+        loop {
+            steam.poll(&ctx, true);
+            if let Ok(r) = job.result.try_recv() {
+                let ready = r.map_err(anyhow::Error::msg)?;
+                assert_eq!(ready.folders.len(), mods.len());
+                println!(
+                    "Pre-warmed {} installed subscriptions passed Join check in {:?}",
+                    mods.len(),
+                    start.elapsed()
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(30), "Timed out");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     #[test]
@@ -673,12 +785,12 @@ mod tests {
         ] {
             steam.generation += 1;
             steam
-                .request(list, tx.clone())
+                .request(list, tx.clone(), None, NetworkSpeed::Fast, Vec::new())
                 .expect("start Steam server list");
             let deadline = std::time::Instant::now() + Duration::from_secs(360);
             let mut count = 0;
             'events: loop {
-                steam.poll(&ctx);
+                steam.poll(&ctx, true);
                 for ev in rx.try_iter() {
                     match ev {
                         GuiEvent::ListRow(g, row) if g == steam.generation => {

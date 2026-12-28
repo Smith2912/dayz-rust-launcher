@@ -413,6 +413,9 @@ impl LauncherApp {
 
 impl ServerRow {
     pub(super) fn official_candidate(&self) -> bool {
+        if self.indexed {
+            return self.index.has(browser::FLAG_OFFICIAL_CAND);
+        }
         let has = |tag: &str| self.tags.split(',').any(|v| v.eq_ignore_ascii_case(tag));
         has("battleye")
             && !["external", "privHive", "allowedFilePatching", "mod"]
@@ -420,6 +423,26 @@ impl ServerRow {
                 .any(|tag| has(tag))
     }
 }
+
+/// Verify an Official server's raw A2S_RULES payload (starting at `b'E'`) against
+/// Bohemia Interactive's RSA-SHA256 public key (cached on disk, auto-refreshed).
+pub(super) fn verify_rules_payload(row: &ServerRow, rules_payload: &[u8]) -> bool {
+    let Ok(rules) = Rule::from_reader(rules_payload) else {
+        return false;
+    };
+    let Ok(parsed) = Arma3Rules::from_rules(&rules) else {
+        return false;
+    };
+    if verify(row, &parsed).unwrap_or(false) {
+        return true;
+    }
+    // Possible BI key rotation: attempt one rate-limited live refetch and re-verify.
+    if refresh_public_key_if_stale(Duration::from_secs(60)) {
+        return verify(row, &parsed).unwrap_or(false);
+    }
+    false
+}
+
 fn verify(row: &ServerRow, parsed: &ssq::rules::arma3::Arma3Rules) -> Option<bool> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
@@ -442,20 +465,48 @@ fn verify(row: &ServerRow, parsed: &ssq::rules::arma3::Arma3Rules) -> Option<boo
     )
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedKey {
+    modulus: String,
+    public_exp: String,
+    fetched_at: u64,
+}
+
 type PublicKey = (Vec<u8>, Vec<u8>);
-fn public_key() -> Option<&'static PublicKey> {
+
+struct KeyStore {
+    key: Option<PublicKey>,
+    last_attempt: Option<std::time::Instant>,
+    refreshing: bool,
+}
+
+fn key_store() -> &'static std::sync::RwLock<KeyStore> {
+    use std::sync::{OnceLock, RwLock};
+    static STORE: OnceLock<RwLock<KeyStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        RwLock::new(KeyStore {
+            key: None,
+            last_attempt: None,
+            refreshing: false,
+        })
+    })
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn decode_key_pair(modulus_b64: &str, exp_b64: &str) -> Option<PublicKey> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use std::sync::{Mutex, OnceLock};
-    static KEY: OnceLock<PublicKey> = OnceLock::new();
-    static ATTEMPT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    if let Some(key) = KEY.get() {
-        return Some(key);
-    }
-    let mut attempt = ATTEMPT.lock().ok()?;
-    if attempt.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-        return KEY.get();
-    }
-    *attempt = Some(std::time::Instant::now());
+    let n = STANDARD.decode(modulus_b64).ok()?;
+    let e = STANDARD.decode(exp_b64).ok()?;
+    (!n.is_empty() && !e.is_empty()).then_some((n, e))
+}
+
+fn fetch_key_live() -> Option<(PublicKey, CachedKey)> {
     let value: serde_json::Value = ureq::get("https://key-dayz.bistudio.com/public")
         .timeout(Duration::from_secs(5))
         .call()
@@ -463,9 +514,75 @@ fn public_key() -> Option<&'static PublicKey> {
         .into_json()
         .ok()?;
     let key = &value["keys"]["public"];
-    let n = STANDARD.decode(key["modulus"].as_str()?).ok()?;
-    let e = STANDARD.decode(key["publicExp"].as_str()?).ok()?;
-    Some(KEY.get_or_init(|| (n, e)))
+    let modulus = key["modulus"].as_str()?.to_owned();
+    let public_exp = key["publicExp"].as_str()?.to_owned();
+    let pair = decode_key_pair(&modulus, &public_exp)?;
+    let cached = CachedKey {
+        modulus,
+        public_exp,
+        fetched_at: now_unix(),
+    };
+    if let Some(path) = session::path("official-key-v1.json") {
+        let _ = session::store(&path, &cached);
+    }
+    Some((pair, cached))
+}
+
+fn refresh_public_key_if_stale(min_interval: Duration) -> bool {
+    {
+        let mut guard = key_store().write().unwrap();
+        if guard
+            .last_attempt
+            .is_some_and(|t| t.elapsed() < min_interval)
+        {
+            return false;
+        }
+        guard.last_attempt = Some(std::time::Instant::now());
+    }
+    if let Some((pair, _)) = fetch_key_live() {
+        let mut guard = key_store().write().unwrap();
+        guard.key = Some(pair);
+        return true;
+    }
+    false
+}
+
+fn public_key() -> Option<PublicKey> {
+    if let Some(k) = key_store().read().unwrap().key.clone() {
+        return Some(k);
+    }
+    // Check on-disk cache first for 0ms Official verification startup.
+    if let Some(cached) = session::path("official-key-v1.json")
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<CachedKey>(&b).ok())
+    {
+        if let Some(pair) = decode_key_pair(&cached.modulus, &cached.public_exp) {
+            let stale = now_unix().saturating_sub(cached.fetched_at) > 86_400;
+            let spawn_refresh = {
+                let mut guard = key_store().write().unwrap();
+                guard.key = Some(pair.clone());
+                if stale && !guard.refreshing {
+                    guard.refreshing = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if spawn_refresh {
+                std::thread::Builder::new()
+                    .name("official-key-refresh".into())
+                    .spawn(|| {
+                        crate::winproc::set_below_normal_priority();
+                        let _ = refresh_public_key_if_stale(Duration::from_secs(60));
+                        key_store().write().unwrap().refreshing = false;
+                    })
+                    .ok();
+            }
+            return Some(pair);
+        }
+    }
+    refresh_public_key_if_stale(Duration::from_secs(60));
+    key_store().read().unwrap().key.clone()
 }
 
 // Fan out the advertised rules queries without blocking Steam callbacks.

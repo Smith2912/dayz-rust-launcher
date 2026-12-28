@@ -9,10 +9,35 @@ pub const START_PAGES: [Page; 6] = [
     Page::Servers,
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NetworkSpeed {
+    Safe = 0,
+    #[default]
+    Fast = 1,
+    Ludicrous = 2,
+}
+
+impl NetworkSpeed {
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::Safe,
+            2 => Self::Ludicrous,
+            _ => Self::Fast,
+        }
+    }
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct Preferences {
     #[serde(default)]
     auto_subscribe: bool,
+    #[serde(default)]
+    perf_hud: bool,
+    #[serde(default)]
+    refresh_speed: NetworkSpeed,
     default_page: usize,
     after_start: usize,
     watched: Vec<String>,
@@ -38,6 +63,8 @@ fn preferences_path() -> Option<std::path::PathBuf> {
 #[derive(Default)]
 pub struct Views {
     pub auto_subscribe: bool,
+    pub perf_hud: bool,
+    pub refresh_speed: NetworkSpeed,
     pub options_menu: bool,
     pub mods_options: bool,
     pub more: bool,
@@ -94,6 +121,8 @@ impl Views {
             view.watched = p.watched;
             view.params.favorites = p.favorites;
             view.auto_subscribe = p.auto_subscribe;
+            view.perf_hud = p.perf_hud;
+            view.refresh_speed = p.refresh_speed;
             view.steam_links = p.steam_links;
             view.classic = p.classic;
             view.tray = p.tray;
@@ -109,6 +138,8 @@ impl Views {
             watched: self.watched.clone(),
             favorites: self.params.favorites.clone(),
             auto_subscribe: self.auto_subscribe,
+            perf_hud: self.perf_hud,
+            refresh_speed: self.refresh_speed,
             steam_links: self.steam_links,
             classic: self.classic,
             tray: self.tray,
@@ -534,6 +565,25 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
             "Applies to all servers. Recovered lists still require review.",
             14.,
             MUTED,
+        );
+        text(ui, 256., 678., "Performance & Network", 16., RED_HOVER);
+        text(ui, 256., 716., "Server refresh speed:", 14., WHITE);
+        let mut speed_idx = v.refresh_speed.index();
+        combo(
+            ui,
+            rect(413., 703., 200., 28.),
+            "refresh-speed",
+            &["Safe (router-friendly)", "Fast (adaptive)", "Ludicrous (max UDP)"],
+            &mut speed_idx,
+        );
+        v.refresh_speed = NetworkSpeed::from_index(speed_idx);
+        check(
+            ui,
+            636.,
+            716.,
+            "Show performance HUD (Ctrl+Shift+P)",
+            &mut v.perf_hud,
+            "perf-hud",
         );
         for (idx, (y, label)) in [
             (239., "Minimize Launcher to tray"),

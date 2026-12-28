@@ -98,6 +98,51 @@ On December 21, 2026, a separate release-mode run finished 287 Official servers 
 
 In a separate earlier comparison of two **Rust development builds**, the Official tab finished in 9.99 s for 288 servers and then 5.40 s for 290. Community finished in 121.72 s for 9,730 servers and then 26.08 s for 9,749. These single runs had different response counts and network conditions.
 
+### v0.2.0 Performance Pass
+
+Measured on December 28, 2026 on the same Windows 11 PC (Ryzen 5 9600X, Crucial P310 NVMe, RTX 5070) with release profile `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`. See [performance-and-roadmap.md](performance-and-roadmap.md) for architecture details and the Phase 2 roadmap.
+
+#### Live server lists (`v0.2.0`, `glow-backend`, `Fast = 420 / 2400`, O(1) `ep_to_gen`, `+64` Official headroom)
+
+Two spaced uncached `live_public_refresh` runs (25 s cooldown, zero disk cache reads or writes). Steamworks supplies the directory stream; the custom 16-socket non-blocking UDP A2S engine (`src/gui/a2s_engine.rs`) performs all live `A2S_INFO` queries and pipelines Official `A2S_RULES` + RSA-SHA256 verification.
+
+| Run | Official 1 | 100 | 250 | Complete | Community 1 | 100 | 250 | 1,000 | 5,000 | 9,000 | Complete | Retries |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1996 ms | 2248 ms | 2548 ms | 7482 ms (288/292) | 1103 ms | 1167 ms | 1279 ms | 1932 ms | 4127 ms | 6575 ms | 8545 ms (9565/10000) | 3 / 657 |
+| 2 | 696 ms | 1110 ms | 1439 ms | 6281 ms (290/292) | 506 ms | 678 ms | 816 ms | 1284 ms | 3249 ms | 5299 ms | 6922 ms (9605/10000) | 3 / 441 |
+| **Mean** | **1346 ms** | **1679 ms** | **1994 ms** | **6881 ms** | **804 ms** | **923 ms** | **1048 ms** | **1608 ms** | **3688 ms** | **5937 ms** | **7734 ms** | |
+
+An earlier `680 / 3600` pacing experiment produced 3× more packet retries (`1,472–2,128` vs `441–842`) and fewer Official replies, so `Fast` remained at `420 / 2400`.
+
+#### Startup & GPU backend A/B (`eframe 0.27`, no `persistence`, 4 paired runs each)
+
+| Build | EXE size | Frame 1 | Vanilla median | Rust median |
+|---|---:|---:|---:|---:|
+| `glow-backend` (default, before Frame-1 breather) | 11,494,400 B | 147 ms | 865.5 ms | **440.0 ms** |
+| `glow-backend` (default, final decoupled Frame 1/2) | 11,492,352 B | 144 ms | 984.5 ms | **469.0 ms** |
+| `wgpu-backend` (optional Cargo feature) | 16,165,376 B | 753 ms | 935.0 ms | 487.5 ms |
+
+Stage trace on the decoupled `glow-backend` release build: `elev=8ms paths=8ms win=11ms f1=144ms art=158ms cat=169ms mods=175ms steam=236ms`. Remaining time to Windows' `MainWindowHandle`/`Responding` is dominated by OS launch overhead (~80 ms), `winit`/OpenGL context creation (~136 ms), and initial OpenGL driver texture upload/swap.
+
+#### Browser index, binary caches & mod verification (`v0.2.0`)
+
+- **Binary catalog & filter/sort (`benchmark_local_browser`):**
+  - Official (`official-v2.bin`, `41,908` B vs `102,590` B JSON, -59%): 283 rows cold load+index **`550.5 µs`** (was `5.59 ms`, 10.2× faster), filter+sort (44 hits) **`3.78 µs`**, cached frame hit **`6 ns`**, unfiltered **`96 ns`**.
+  - Community (`community-v2.bin`, `1,838,463` B vs `3,924,333` B JSON, -53%): 9,698 rows cold load+index **`10.30 ms`** (was `13.86 ms`), filter+sort (2,932 hits) **`201.7 µs`**, cached frame hit **`6 ns`**, unfiltered **`730 ns`**.
+- **Cold raw NVMe SHA-1 library scan (`entire_installed_library`, `sha1` SHA-NI + `FILE_FLAG_SEQUENTIAL_SCAN`):**
+  - 179 mods / 2,596 files / `54,036,269,605` bytes (**54.04 GB**) in **`12.94 s`** (**`4.18 GB/s`**, 12 workers / 1 MiB buffer; 8 workers / 2 MiB took `13.18 s` / `4.10 GB/s`). At that rate, v0.1.0's `31.29 GB` takes `~7.49 s` vs `15.72 s` (`1.99 GB/s`).
+- **Warm 80-mod check (`subscribed_mod_gate`, 1,155 files, 5 repeats):**
+  - `442.9`, `183.9`, `202.5`, `252.7`, `195.7 ms` — median **`202.5 ms`** (down from `247.3 ms`), with overlapped local USN checks taking **`0.78–1.06 ms`** (down from `27.8 ms`, ~26–30× faster) inside the live Steam `query_items` round trip.
+- **Pre-warmed 80-mod Join (`prewarmed_mod_gate`, Review → Join, 3 repeats):**
+  - `33.3`, `29.1`, `30.8 ms` — median **`30.8 ms`** (reuses fresh <15 s speculative Steam timestamps while still running live `item_state`, `item_install_info`, USN, and manifest checks).
+- **Consolidated binary cache sizes (`%LOCALAPPDATA%\dayz-launcher-rs`):**
+  - `verified-v2.bin`: `292,547` B (single file replacing 179 `verified-v1/*.json` files totaling `1,537,595` B, -81%).
+  - `font-cache-v1.bin`: `1,383,467` B (launcher's own rasterized Arial DirectWrite atlases; zero extracted DayZ artwork written to disk).
+  - `official-key-v1.json`: `415` B (cached BI RSA public key with 24h background refresh and 60s rotation fallback).
+- **New diagnostics & controls:**
+  - **Ctrl+Shift+P** (or **Options → Launcher Options → Show performance HUD**) toggles an optional lightweight overlay showing frame ms / FPS, Working Set RAM, UDP sent/received/in-flight counts, last filter µs, and hash GB/s.
+  - **Options → Launcher Options → Server refresh speed** selects `Safe` (160 in-flight / 700 pkt/s), `Fast` (default adaptive, 420 / 2,400), or `Ludicrous` (1,100 / 5,500).
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.
