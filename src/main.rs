@@ -19,6 +19,7 @@ mod protocol;
 mod news;
 mod params;
 mod presets;
+mod profiles;
 mod settings;
 mod winproc;
 

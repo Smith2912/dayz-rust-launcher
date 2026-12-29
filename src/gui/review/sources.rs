@@ -127,6 +127,108 @@ pub(in crate::gui) fn remember(row: &ServerRow, req: &Requirements) -> Result<()
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(in crate::gui) struct ServerCard {
+    pub tagline: Option<String>,
+    pub discord: Option<String>,
+    pub website: Option<String>,
+    pub wipe_schedule: Option<String>,
+    pub last_wipe: Option<String>,
+    pub next_wipe: Option<String>,
+    pub rules: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedCard {
+    expires_at: u64,
+    card: ServerCard,
+}
+
+fn clean_text(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let s: String = raw?
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect();
+    (!s.is_empty()).then_some(s)
+}
+
+fn clean_https_url(raw: Option<String>, discord_only: bool) -> Option<String> {
+    let s = raw?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if discord_only {
+        let valid_discord = host == "discord.gg" && parsed.path().len() > 1
+            || matches!(host.as_str(), "discord.com" | "discordapp.com")
+                && parsed.path().starts_with("/invite/")
+                && parsed.path().len() > "/invite/".len();
+        if !valid_discord {
+            return None;
+        }
+    }
+    Some(parsed.to_string())
+}
+
+impl ServerCard {
+    pub(super) fn sanitize(self) -> Option<Self> {
+        let rules: Vec<String> = self
+            .rules
+            .into_iter()
+            .filter_map(|r| clean_text(Some(r), 120))
+            .take(8)
+            .collect();
+        let clean = Self {
+            tagline: clean_text(self.tagline, 140),
+            discord: clean_https_url(self.discord, true),
+            website: clean_https_url(self.website, false),
+            wipe_schedule: clean_text(self.wipe_schedule, 64),
+            last_wipe: clean_text(self.last_wipe, 64),
+            next_wipe: clean_text(self.next_wipe, 64),
+            rules,
+        };
+        let empty = clean.tagline.is_none()
+            && clean.discord.is_none()
+            && clean.website.is_none()
+            && clean.wipe_schedule.is_none()
+            && clean.last_wipe.is_none()
+            && clean.next_wipe.is_none()
+            && clean.rules.is_empty();
+        (!empty).then_some(clean)
+    }
+}
+
+pub(in crate::gui) fn cached_card(row: &ServerRow) -> Option<ServerCard> {
+    if source(row).ok()?.is_empty() {
+        return None;
+    }
+    let bytes = fs::read(path(row, "card").ok()?).ok()?;
+    let cached: CachedCard = serde_json::from_slice(&bytes).ok()?;
+    if cached.expires_at <= now() {
+        return None;
+    }
+    cached.card.sanitize()
+}
+
+pub(super) fn previous_snapshot(row: &ServerRow) -> Option<(Vec<u64>, u64)> {
+    local::saved(row, "joined")
+        .or_else(|| local::saved(row, "verified"))
+        .map(|h| (h.mods, h.checked))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
@@ -136,6 +238,8 @@ struct Manifest {
     generated_at: u64,
     expires_at: u64,
     mods: Vec<u64>,
+    #[serde(default)]
+    card: Option<ServerCard>,
 }
 pub(super) fn valid_ids(ids: &[u64]) -> bool {
     let mut seen = HashSet::with_capacity(ids.len());
@@ -226,6 +330,9 @@ impl Manifest {
         }
         live.items = listed(&self.mods, &live.items);
         live.status = ListStatus::Manifest { advertised };
+        if let Some(card) = self.card.clone().and_then(ServerCard::sanitize) {
+            live.card = Some(card);
+        }
         Ok(())
     }
 }
@@ -246,6 +353,8 @@ fn reconcile(
                 overflow: false,
                 verified: false,
                 minimum: None,
+                card: None,
+                diff: None,
             });
         }
     };
@@ -321,6 +430,15 @@ pub(super) fn resolve(
         None
     };
     let mut req = reconcile(live, history, manifest)?;
+    if let (Some(card), Ok(p)) = (&req.card, path(row, "card")) {
+        let _ = session::store(
+            &p,
+            &CachedCard {
+                expires_at: now() + 86_400,
+                card: card.clone(),
+            },
+        );
+    }
     if local::eligible(&req) {
         if let Some((ids, kind)) = local::candidate(row, &req) {
             local::apply(&mut req, &ids, kind);
@@ -354,6 +472,8 @@ mod tests {
             } else {
                 ListStatus::Advertised
             },
+            card: None,
+            diff: None,
         }
     }
     fn hist() -> History {
@@ -367,6 +487,7 @@ mod tests {
             generated_at: 1000,
             expires_at: 2000,
             mods: ids.to_vec(),
+            card: None,
         }
     }
     #[test]
@@ -506,6 +627,34 @@ mod tests {
         let mut complete = req(&[10, 20], 2);
         complete.status = ListStatus::Complete;
         assert!(owner(&[10, 20, 30]).merge(&mut complete).is_err());
+    }
+    #[test]
+    fn manifest_card_sanitizes_and_is_backward_compatible() {
+        let minimal = r#"{"schema":1,"server":"192.0.2.1:2302","queryPort":27016,"generatedAt":1000,"expiresAt":2000,"mods":[10,20]}"#;
+        let m_min: Manifest = read_json(minimal.as_bytes()).unwrap();
+        assert!(m_min.card.is_none());
+
+        let with_card = r#"{"schema":1,"server":"192.0.2.1:2302","queryPort":27016,"generatedAt":1000,"expiresAt":2000,"mods":[10,20],"card":{"tagline":"  1PP\r\nVanilla+  ","discord":"https://discord.gg/abc123","website":"javascript:alert(1)","wipeSchedule":"Monthly","rules":["Be fair","","No hacks"]}}"#;
+        let m_card: Manifest = read_json(with_card.as_bytes()).unwrap();
+        let mut live = req(&[10, 20], 2);
+        m_card.merge(&mut live).unwrap();
+        let card = live.card.unwrap();
+        assert_eq!(card.tagline.as_deref(), Some("1PPVanilla+"));
+        assert_eq!(card.discord.as_deref(), Some("https://discord.gg/abc123"));
+        assert!(card.website.is_none());
+        assert_eq!(card.wipe_schedule.as_deref(), Some("Monthly"));
+        assert_eq!(card.rules, vec!["Be fair", "No hacks"]);
+
+        // Non-discord URLs dropped from discord field without breaking manifest
+        let bad_discord = ServerCard {
+            discord: Some("https://evil.example/invite/foo".into()),
+            website: Some("https://server.example".into()),
+            ..Default::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert!(bad_discord.discord.is_none());
+        assert_eq!(bad_discord.website.as_deref(), Some("https://server.example/"));
     }
     #[test]
     #[ignore = "Read a locally published 10,000-ID test manifest and the verified live server history"]

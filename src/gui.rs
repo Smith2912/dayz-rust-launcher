@@ -82,6 +82,7 @@ struct BootstrapData {
     news: Option<NewsCache>,
     session: Option<session::Session>,
     intel: intel::ServerIntel,
+    profiles: crate::profiles::ProfileStore,
 }
 
 #[derive(Default)]
@@ -194,6 +195,11 @@ pub struct LauncherApp {
     pub(super) cleaner_confirm: Option<CleanerAction>,
     pub(super) cleaner_busy: bool,
     pub(super) cleaner_notice: Option<String>,
+    pub(super) profiles: crate::profiles::ProfileStore,
+    pub(super) profile_new_open: bool,
+    pub(super) profile_new_name: String,
+    pub(super) profile_link_preset: bool,
+    pub(super) tweaks_menu: bool,
     pub(super) friends: friends::FriendsRadar,
     pub(super) intel: intel::ServerIntel,
     pub(super) watcher: watcher::SlotWatcher,
@@ -454,6 +460,11 @@ impl LauncherApp {
             cleaner_confirm: None,
             cleaner_busy: false,
             cleaner_notice: None,
+            profiles: crate::profiles::ProfileStore::default(),
+            profile_new_open: false,
+            profile_new_name: String::new(),
+            profile_link_preset: true,
+            tweaks_menu: false,
             friends: friends::FriendsRadar::default(),
             intel: intel::ServerIntel::default(),
             watcher: watcher::SlotWatcher::default(),
@@ -586,6 +597,11 @@ impl LauncherApp {
                     } else {
                         intel::ServerIntel::load_from_disk()
                     };
+                    let profiles = if safe_mode {
+                        crate::profiles::ProfileStore::default()
+                    } else {
+                        crate::profiles::ProfileStore::load()
+                    };
                     crate::perf::mark(&crate::perf::MODS_READY_MS);
                     let _ = tx_b.send(GuiEvent::BootstrapReady(Box::new(BootstrapData {
                         game_version,
@@ -602,6 +618,7 @@ impl LauncherApp {
                         news,
                         session,
                         intel,
+                        profiles,
                     })));
                 })
                 .ok();
@@ -1652,6 +1669,9 @@ impl LauncherApp {
                 }
                 GuiEvent::Be(BeEvent::Eof) => self.push_log("BE: status stream closed".to_string()),
                 GuiEvent::Requirements(g, row, result) => {
+                    self.browser
+                        .card_cache
+                        .remove(&(row.ip.clone(), row.port));
                     if g == self.review.generation
                         && self.review.target.is_some()
                         && self.browser.mods
@@ -1707,6 +1727,7 @@ impl LauncherApp {
                     self.active_preset = data.active_preset;
                     self.news = data.news;
                     self.intel = data.intel;
+                    self.profiles = data.profiles;
                     self.browser.bump_rev();
                     if let Some(state) = data.session {
                         if let Some(be) = state.be {

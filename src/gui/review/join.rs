@@ -218,6 +218,8 @@ mod tests {
             verified: false,
             minimum: Some(1),
             overflow: false,
+            card: None,
+            diff: None,
         }
     }
     #[test]

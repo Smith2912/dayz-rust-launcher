@@ -62,7 +62,8 @@ Seamless DayZ dark/red visual theme with optional expanded Pro views. Every feat
 - Live in-launcher Workshop download speed/ETA monitor.
 - **Verified gates:** 99/99 unit tests passing, 0 compiler warnings, 40 real mods (121 PBOs) scanned in `98.4 ms` / analyzed in `140.7 µs`, `benchmark_local_browser` on 9,698 Community rows at `268.9 µs` filter+sort / `157.5 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,075,008` B.
 
-### Wave 3 (v0.5) — System Tweaker + Server Owner Ecosystem
+### Wave 3 (v0.5) — System Tweaker + Server Owner Ecosystem *(Shipped in `v0.5.0`)*
 - Per-server mod-update diffs.
 - CPU/launch performance profiles & multi-profile switcher.
 - Rich verified server cards (Discord/wipe/rules metadata).
+- **Verified gates:** 105/105 unit tests passing, 0 compiler warnings, `Publish-DayZMods.ps1` minimal/card/validation tests passing, `benchmark_local_browser` on 9,466 Community rows at `270.5 µs` filter+sort / `158.1 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,212,736` B.

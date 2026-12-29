@@ -181,6 +181,23 @@ Built on top of `v0.3.0` with zero new crate dependencies and zero compiler warn
 
 `installed_theme` passed in `0.02 s`.
 
+### v0.5.0 System Tweaker & Server Owner Ecosystem
+
+Built on top of `v0.4.0` with zero new crate dependencies and zero compiler warnings (`dayz-launcher-rs.exe` is `12,212,736` B, +138 KB vs `v0.4.0`; **105 passed, 0 failed, 18 ignored**).
+
+- **Per-server mod-update diffs (`src/gui/review.rs`, `src/gui/review/sources.rs`, `src/gui/servers_page.rs`):** Pure `compute_mod_diff()` compares current advertised/verified server mod lists against `previous_snapshot()` (last confirmed join or verified snapshot), computing `added`, `removed`, `updated` (local Steam `NEEDS_UPDATE` / `install_info.timestamp > prev_at`), and `reordered`. Surfaced on the Join Review header, `[NEW]`/`[UPDATED]` mod pills, and muted removed-IDs footer.
+- **Launch & CPU performance profiles + Quick Tweaks (`src/profiles.rs`, `src/gui/pages.rs`):** Atomic JSON store (`%LOCALAPPDATA%\dayz-launcher-rs\launch-profiles-v1.json`) loaded off the UI thread during bootstrap, stripping control chars, indices `3`/`12`, and `-password=` from `raw_args`. Appends `FIELDS[15..20]` (`cpuCount`, `noSplash`, `skipIntro`, `noborder`, `malloc`) without shifting `0..15` for `session.json` compatibility. Adds width-gated Parameters toolbar profile switcher (`(Default)`, `Save`, `New`, `Del`, optional linked preset) and `Tweaks` popup (`High FPS` via `recommended_cpu_count()`, `Fast Borderless`, `Creator / Modding`, `Clear Performance Tweaks`).
+- **Rich verified server cards (`src/gui/review/sources.rs`, `src/gui/browser.rs`, `src/gui/servers_page.rs`, `Publish-DayZMods.ps1`, `SERVER-MANIFEST.md`):** Optional `"card"` object inside user-pinned HTTPS manifests (`schema: 1`, backward-compatible when omitted) with strict text sanitization and URL validation (`discord` limited to `https://discord.gg/`, `https://discord.com/invite/`, `https://discordapp.com/invite/`; `website` public `https://`; ≤ 8 rules). Never trusts unpinned A2S strings; cached per configured source URL + expiry with `browser.card_cache` invalidation on fresh requirements; renders expanded-row `"Owner Info ↗"` pill and Join Review `"VERIFIED OWNER CARD"` panel.
+
+#### Local browser benchmark (`v0.5.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 290 | `528.2 µs` | `7.7 µs` (86 hits) | `2.071 µs` (15 hits) | `7 ns` | `99 ns` |
+| Community | 9,466 | `10.648 ms` | `270.5 µs` (3,265 hits) | `158.1 µs` (2,257 hits) | `6 ns` | `737 ns` |
+
+`installed_theme` passed in `0.02 s`; `Publish-DayZMods.ps1` passed minimal mode, full `card` mode, and invalid Discord URL rejection checks.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

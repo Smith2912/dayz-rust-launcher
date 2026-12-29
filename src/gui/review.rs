@@ -7,12 +7,104 @@ pub(super) mod join;
 mod metadata;
 mod overflow;
 mod sources;
-pub(super) use sources::{discovery, local, remember, set_source, source};
+pub(super) use sources::{cached_card, discovery, local, remember, set_source, source, ServerCard};
 #[derive(Clone, Debug)]
 pub(super) struct Required {
     pub name: String,
     pub id: Option<u64>,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ModDiff {
+    pub previous_checked: u64,
+    pub added: Vec<u64>,
+    pub removed: Vec<u64>,
+    pub updated: Vec<u64>,
+    pub reordered: bool,
+}
+
+impl ModDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.updated.is_empty()
+            && !self.reordered
+    }
+    pub fn summary(&self, now_secs: u64) -> String {
+        let age_secs = now_secs.saturating_sub(self.previous_checked);
+        let age = if age_secs < 3600 {
+            format!("{}m ago", (age_secs / 60).max(1))
+        } else if age_secs < 86_400 {
+            format!("{}h ago", age_secs / 3600)
+        } else {
+            format!("{}d ago", age_secs / 86_400)
+        };
+        if self.is_empty() {
+            return format!("Unchanged since last join ({age})");
+        }
+        let mut parts = Vec::new();
+        if !self.added.is_empty() {
+            parts.push(format!("+{} added", self.added.len()));
+        }
+        if !self.removed.is_empty() {
+            parts.push(format!("-{} removed", self.removed.len()));
+        }
+        if !self.updated.is_empty() {
+            parts.push(format!("{} updated", self.updated.len()));
+        }
+        if self.reordered {
+            parts.push("reordered".to_owned());
+        }
+        format!("{} since {age}", parts.join(" · "))
+    }
+}
+
+pub(super) fn compute_mod_diff(
+    prev_ids: &[u64],
+    prev_at: u64,
+    current: &[Required],
+    updated_set: &rustc_hash::FxHashSet<u64>,
+) -> ModDiff {
+    use rustc_hash::FxHashSet;
+    let prev_set: FxHashSet<u64> = prev_ids.iter().copied().collect();
+    let cur_ids: Vec<u64> = current.iter().filter_map(|m| m.id).collect();
+    let cur_set: FxHashSet<u64> = cur_ids.iter().copied().collect();
+
+    let added: Vec<u64> = cur_ids
+        .iter()
+        .copied()
+        .filter(|id| !prev_set.contains(id))
+        .collect();
+    let removed: Vec<u64> = prev_ids
+        .iter()
+        .copied()
+        .filter(|id| !cur_set.contains(id))
+        .collect();
+    let updated: Vec<u64> = cur_ids
+        .iter()
+        .copied()
+        .filter(|id| prev_set.contains(id) && updated_set.contains(id))
+        .collect();
+    let prev_common: Vec<u64> = prev_ids
+        .iter()
+        .copied()
+        .filter(|id| cur_set.contains(id))
+        .collect();
+    let cur_common: Vec<u64> = cur_ids
+        .iter()
+        .copied()
+        .filter(|id| prev_set.contains(id))
+        .collect();
+    let reordered = prev_common != cur_common;
+
+    ModDiff {
+        previous_checked: prev_at,
+        added,
+        removed,
+        updated,
+        reordered,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Requirements {
     pub items: std::sync::Arc<[Required]>,
@@ -20,6 +112,8 @@ pub(super) struct Requirements {
     pub verified: bool,
     pub overflow: bool,
     pub minimum: Option<usize>,
+    pub card: Option<sources::ServerCard>,
+    pub diff: Option<ModDiff>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ListStatus {
@@ -123,6 +217,7 @@ fn resolve_setup(
     })?;
     let Some(raw) = direct.filter(|r| r.items.iter().any(|m| m.id.is_none())) else {
         peers(&mut result);
+        attach_diff_and_card(row, &mut result, client);
         return Ok(result);
     };
     if raw.verified
@@ -132,6 +227,7 @@ fn resolve_setup(
             ListStatus::ManifestConflict | ListStatus::ManifestUnavailable
         )
     {
+        attach_diff_and_card(row, &mut result, client);
         return Ok(result);
     }
     let Some(client) = client else { return Ok(raw) };
@@ -146,7 +242,45 @@ fn resolve_setup(
             checked = metadata::finish(client, &raw, candidate);
         }
     }
+    attach_diff_and_card(row, &mut checked, Some(client));
     Ok(checked)
+}
+
+fn attach_diff_and_card(
+    row: &ServerRow,
+    req: &mut Requirements,
+    client: Option<&steamworks::Client>,
+) {
+    if req.card.is_none() {
+        req.card = sources::cached_card(row);
+    }
+    if req.ready() {
+        if let Some((prev_ids, prev_at)) = sources::previous_snapshot(row) {
+            let mut updated_set = rustc_hash::FxHashSet::default();
+            if let Some(c) = client {
+                let ugc = c.ugc();
+                for item in req.items.iter() {
+                    let Some(id) = item.id else { continue };
+                    let file = steamworks::PublishedFileId(id);
+                    if ugc
+                        .item_state(file)
+                        .contains(steamworks::ItemState::NEEDS_UPDATE)
+                        || ugc
+                            .item_install_info(file)
+                            .is_some_and(|info| (info.timestamp as u64) > prev_at)
+                    {
+                        updated_set.insert(id);
+                    }
+                }
+            }
+            req.diff = Some(compute_mod_diff(
+                &prev_ids,
+                prev_at,
+                &req.items,
+                &updated_set,
+            ));
+        }
+    }
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -248,6 +382,8 @@ fn from_rules(row: &ServerRow, rules: &[Rule]) -> Result<Requirements, String> {
         overflow: overflowed,
         status,
         minimum,
+        card: None,
+        diff: None,
     })
 }
 fn complete_list(
@@ -311,6 +447,8 @@ fn complete_list(
         verified: false,
         overflow: false,
         minimum: None,
+        card: None,
+        diff: None,
     })
 }
 impl LauncherApp {
@@ -718,5 +856,44 @@ mod tests {
         assert!(
             complete_list(vec!["steam:2".into(), "steam:1000".into()], Some(&partial)).is_err()
         );
+    }
+    #[test]
+    fn mod_diff_detects_added_removed_updated_and_reorder() {
+        let items: Vec<Required> = [(10, "A"), (30, "C"), (20, "B"), (40, "D")]
+            .into_iter()
+            .map(|(id, name)| Required {
+                id: Some(id),
+                name: name.into(),
+            })
+            .collect();
+        let mut updated = rustc_hash::FxHashSet::default();
+        updated.insert(20);
+        let diff = compute_mod_diff(&[10, 20, 30, 50], 1000, &items, &updated);
+        assert_eq!(diff.added, vec![40]);
+        assert_eq!(diff.removed, vec![50]);
+        assert_eq!(diff.updated, vec![20]);
+        assert!(diff.reordered);
+        let summary = diff.summary(1000 + 7200);
+        assert!(summary.contains("+1 added"));
+        assert!(summary.contains("-1 removed"));
+        assert!(summary.contains("1 updated"));
+        assert!(summary.contains("reordered"));
+        assert!(summary.contains("2h ago"));
+
+        let same_items: Vec<Required> = [10, 20, 30]
+            .into_iter()
+            .map(|id| Required {
+                id: Some(id),
+                name: id.to_string(),
+            })
+            .collect();
+        let empty = compute_mod_diff(
+            &[10, 20, 30],
+            1000,
+            &same_items,
+            &rustc_hash::FxHashSet::default(),
+        );
+        assert!(empty.is_empty());
+        assert!(empty.summary(1000 + 172_800).contains("Unchanged"));
     }
 }

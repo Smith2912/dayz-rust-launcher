@@ -307,6 +307,8 @@ mod tests {
             verified: false,
             overflow: true,
             status: ListStatus::Incomplete,
+            card: None,
+            diff: None,
         }
     }
     fn item(id: u64, name: &str) -> Item {

@@ -10,6 +10,9 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
+- **See what changed in a server’s mods before you join.** When you return to a server you joined before, the Join screen flags newly added, updated, and removed mods (plus load-order changes) so you know why Steam is downloading before DayZ opens.
+- **Save launch profiles and one-click performance tweaks.** Switch between custom launch profiles right on the **Parameters** page—each can also link to a mod preset—or choose a built-in tweak (**High FPS**, **Fast Borderless**, **Creator / Modding**) to set CPU core count, skip intros, and borderless window mode without editing command-line flags by hand.
+- **Verified server info cards from server owners.** When a server owner includes an optional server card with their mod list, you get an **Owner Info** button on the server row and a verified card in the Join screen showing the server’s Discord invite, website, wipe schedule, and rules.
 - **Reclaim wasted disk space with the Workshop Disk Cleaner (opt-in).** Open **Mods → Disk Cleaner** to see exact GB used by every installed mod, spot leftover folders from unsubscribed mods and mods not used by any preset or saved server, and safely clean them up with explicit confirmation.
 - **Catch missing mod dependencies and conflicts before launching.** Click **Deps OK / Issues** on the **Mods** page to see missing dependencies (with one-click **Enable Provider** when already installed), load-order problems (with one-click **Fix Order** / **Fix All Order Issues**), and conflicting mods before DayZ crashes.
 - **Share a full mod list in a single Discord message.** Click **Preset → Copy Pack Code** to copy a compact `DZPACK1:...` code preserving your exact mod order, and paste it into **Preset → Import** (or a `.txt` file) to load the exact same list on another PC.
@@ -62,6 +65,8 @@ Click any screenshot to see it full size.
 | Full servers & crashes | Refresh manually and read raw crash logs yourself. | Opt-in open-slot watcher with chime/taskbar alert (and optional auto-join), plus a plain-English crash/kick helper with one-click mod repair. |
 | Sharing a mod list & checking dependencies | Export/import `.html` files and find broken load orders by launching and crashing. | One-message copy-paste pack codes plus automatic missing-dependency, load-order and conflict checking right on the **Mods** page. |
 | Managing mod disk space & downloads | Clean folders manually and switch to Steam to check download progress. | Built-in **Disk Cleaner** showing GB per mod (with safe confirmation) plus live MB/s progress bars and ETA inside the launcher. |
+| Launch profiles & performance tweaks | Toggle individual checkboxes and edit command-line options by hand every time. | Save switchable launch profiles (optionally linked to a mod preset) and apply one-click **High FPS**, **Fast Borderless**, or **Creator** presets right on the **Parameters** page. |
+| Knowing when a server updates its mods or wipes | Discover mod updates after clicking play and hunt Discord for wipe dates and rules. | See added, updated, and removed mods right in the Join screen, plus an optional verified **Owner Info** card with Discord, website, wipe dates, and rules. |
 
 **What happened on a real server?** On one heavily modded server, the vanilla launcher showed the warning and an empty list. In a separate test on the same server, my launcher found all **79 mods** the server listed. All 79 were already installed. DayZ loaded them in order and connected successfully.
 
@@ -84,7 +89,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 *I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.4.0 keeps the v0.2.0 speed baseline** (`~0.16–0.27 ms` search/filter/sort across `9,698` servers, `6 ns` cached frames, and `~98 ms` to scan 40 mods / 121 mod files for dependencies).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.5.0 keeps the v0.2.0 speed baseline** (`~0.16–0.27 ms` search/filter/sort across `9,466` servers, `6 ns` cached frames).
 - **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
 - **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 
@@ -100,7 +105,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 **Do I need DZSA or a separate account?** No. The launcher checks the server directly and uses Steam for Workshop downloads. Sharing mod lists with other players is off by default. If you turn it on, other players may see your IP address. [How sharing works](docs/technical-guide.md#optional-peer-discovery)
 
-**Do server owners need to install anything?** No. If players keep getting an incomplete list, owners can [share a complete mod list](SERVER-MANIFEST.md) using the optional [server tools](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-ServerTools.zip).
+**Do server owners need to install anything?** No. If players keep getting an incomplete list—or if owners want to show a verified Discord invite, wipe schedule, and rules card—they can [share a complete mod list](SERVER-MANIFEST.md) using the optional [server tools](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-ServerTools.zip).
 
 ## Help and project links
 

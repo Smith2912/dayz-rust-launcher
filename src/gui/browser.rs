@@ -345,6 +345,7 @@ pub(super) struct Browser {
     pub add_fav: bool,
     pub favorites: Vec<ServerRow>,
     pub fav_set: FxHashSet<(u32, u16)>,
+    pub card_cache: rustc_hash::FxHashMap<(String, u32), Option<super::review::ServerCard>>,
     pub data_rev: u64,
     cache_key: CacheKey,
     cached_visible: Vec<usize>,

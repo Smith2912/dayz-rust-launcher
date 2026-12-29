@@ -841,10 +841,10 @@ pub struct Parameters {
     pub all: bool,
     query: String,
     favorites: Vec<String>,
-    enabled: [bool; 15],
-    values: [String; 15],
+    enabled: [bool; 20],
+    values: [String; 20],
 }
-const FIELDS: [(&str, &str, bool); 15] = [
+const FIELDS: [(&str, &str, bool); 20] = [
     ("mod", "Mods", true),
     ("window", "Force window mode", false),
     ("name", "Profile name", true),
@@ -860,6 +860,11 @@ const FIELDS: [(&str, &str, bool); 15] = [
     ("password", "Server Password", true),
     ("buldozer", "Buldozer", false),
     ("noPause", "No Pause", true),
+    ("cpuCount", "CPU cores", true),
+    ("noSplash", "Skip splash screens", false),
+    ("skipIntro", "Skip intro video", false),
+    ("noborder", "Borderless window", false),
+    ("malloc", "Memory allocator", true),
 ];
 impl Parameters {
     pub(super) fn snapshot(&self) -> Vec<(usize, String)> {
@@ -876,6 +881,19 @@ impl Parameters {
                 self.enabled[*i] = true;
                 self.values[*i] = value.clone();
             }
+        }
+    }
+    pub(super) fn clear_all(&mut self) {
+        self.enabled.fill(false);
+        self.values.fill(String::new());
+    }
+    pub(super) fn apply_entries(&mut self, entries: &[(usize, String)], clear_tweaks_only: bool) {
+        for idx in [15, 16, 17, 18, 19] {
+            self.enabled[idx] = false;
+            self.values[idx].clear();
+        }
+        if !clear_tweaks_only {
+            self.restore(entries);
         }
     }
     pub fn command_enabled(&self) -> bool {
@@ -905,6 +923,7 @@ impl Parameters {
     }
 }
 pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
+    let writable = !app.safe_mode && !app.offline();
     let bar = toolbar(ui);
     let p = &mut app.views.params;
     let stroke = Stroke::new(2.0_f32, WHITE);
@@ -922,10 +941,106 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
     ));
     text(ui, 274., 140., "Restore defaults", 14., WHITE);
     if hit(ui, rect(236., 120., 170., 40.), "restore").clicked() {
-        p.enabled.fill(false);
-        p.values.fill(String::new());
+        p.clear_all();
         app.params_text.clear();
         p.query.clear();
+        app.profiles.active = None;
+        if writable {
+            app.profiles.save();
+        }
+    }
+    let show_profiles = if p.all {
+        bar.width() >= 880.
+    } else {
+        bar.width() >= 640.
+    };
+    let mut apply_profile_name: Option<Option<String>> = None;
+    let mut save_active = false;
+    let mut delete_active = false;
+    let mut apply_tweak: Option<crate::profiles::QuickTweak> = None;
+    if show_profiles {
+        let mut names: Vec<String> = vec!["(Default)".into()];
+        for prof in &app.profiles.profiles {
+            names.push(prof.name.clone());
+        }
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let prev_idx = app
+            .profiles
+            .active
+            .as_deref()
+            .and_then(|a| {
+                app.profiles
+                    .profiles
+                    .iter()
+                    .position(|pr| pr.name.eq_ignore_ascii_case(a))
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let mut chosen_idx = prev_idx;
+        combo(
+            ui,
+            rect(418., 126., 162., 28.),
+            "launch-profile-combo",
+            &name_refs,
+            &mut chosen_idx,
+        );
+        if chosen_idx != prev_idx {
+            apply_profile_name = Some(if chosen_idx == 0 {
+                None
+            } else {
+                Some(names[chosen_idx].clone())
+            });
+        }
+        if button(ui, rect(586., 126., 52., 28.), "Save", false) {
+            save_active = true;
+        }
+        if button(ui, rect(644., 126., 50., 28.), "New", false) {
+            app.profile_new_open = true;
+            app.profile_new_name.clear();
+        }
+        if app.profiles.active.is_some()
+            && button(ui, rect(700., 126., 44., 28.), "Del", false)
+        {
+            delete_active = true;
+        }
+        let tweak_btn = rect(752., 126., 96., 28.);
+        let tweak_clicked = button(ui, tweak_btn, "Tweaks    ", false);
+        chevron(
+            ui,
+            pos2(tweak_btn.right() - 15., tweak_btn.center().y),
+            app.tweaks_menu,
+            TEXT,
+        );
+        if tweak_clicked {
+            app.tweaks_menu = !app.tweaks_menu;
+        }
+        if app.tweaks_menu {
+            let cpu = crate::profiles::recommended_cpu_count();
+            let fps_label = format!("High FPS (Auto {cpu} cores)");
+            let area = rect(752., 156., 210., 144.);
+            if let Some(idx) = menu(
+                ui,
+                "tweaks-popup",
+                area,
+                &[
+                    &fps_label,
+                    "Fast Borderless",
+                    "Creator / Modding",
+                    "Clear Performance Tweaks",
+                ],
+            ) {
+                apply_tweak = Some(match idx {
+                    0 => crate::profiles::QuickTweak::HighFps,
+                    1 => crate::profiles::QuickTweak::FastBorderless,
+                    2 => crate::profiles::QuickTweak::CreatorDebug,
+                    _ => crate::profiles::QuickTweak::ClearTweaks,
+                });
+                app.tweaks_menu = false;
+            }
+            if dismissed(ui, area.union(tweak_btn)) {
+                app.tweaks_menu = false;
+            }
+        }
     }
     if p.all {
         search(
@@ -956,6 +1071,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     4 => Some("Advanced"),
                     10 => Some("Client"),
                     13 => Some("Author"),
+                    15 => Some("Performance"),
                     _ => None,
                 } {
                     let (r, _) = ui.allocate_exact_size(
@@ -1033,7 +1149,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 .add(
                     egui::TextEdit::singleline(value)
                         .password(i == 12)
-                        .desired_width(if matches!(i, 0 | 4 | 7 | 8 | 9 | 11 | 14) {
+                        .desired_width(if matches!(i, 0 | 4 | 7 | 8 | 9 | 11 | 14 | 15 | 19) {
                             250.
                         } else {
                             290.
@@ -1107,7 +1223,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     text(ui, 703., y, "0", 14., MUTED);
                 }
             }
-            if i == 7 || i == 14 {
+            if matches!(i, 7 | 14 | 15 | 19) {
                 chevron(ui, pos2(846., y), false, MUTED);
                 let popup = ui.id().with(("parameter-choice", i));
                 let response = hit(ui, rect(835., y - 13., 23., 26.), ("dropdown", i));
@@ -1115,10 +1231,11 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     ui.memory_mut(|m| m.toggle_popup(popup));
                 }
                 egui::popup_below_widget(ui, popup, &response, |ui| {
-                    let choices: &[&str] = if i == 7 {
-                        &["empty", "chernarusplus", "enoch", "sakhal", "nasdara"]
-                    } else {
-                        &["-1", "0", "1"]
+                    let choices: &[&str] = match i {
+                        7 => &["empty", "chernarusplus", "enoch", "sakhal", "nasdara"],
+                        14 => &["-1", "0", "1"],
+                        15 => &["2", "4", "6", "8", "12", "16"],
+                        _ => &["system", "tbb4malloc_bi_x64"],
                     };
                     for &choice in choices {
                         if ui.selectable_label(value == choice, choice).clicked() {
@@ -1154,6 +1271,138 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
             app.views.save();
         }
     }
+    if let Some(tweak) = apply_tweak {
+        let cpu = crate::profiles::recommended_cpu_count();
+        let entries = crate::profiles::quick_tweak_entries(tweak, cpu);
+        let clear_only = tweak == crate::profiles::QuickTweak::ClearTweaks;
+        app.views.params.apply_entries(&entries, clear_only);
+        app.push_log(match tweak {
+            crate::profiles::QuickTweak::HighFps => {
+                format!("Applied High FPS tweak ({cpu} CPU cores).")
+            }
+            crate::profiles::QuickTweak::FastBorderless => {
+                "Applied Fast Borderless launch tweak.".into()
+            }
+            crate::profiles::QuickTweak::CreatorDebug => {
+                "Applied Creator / Modding launch tweak.".into()
+            }
+            crate::profiles::QuickTweak::ClearTweaks => {
+                "Cleared performance tweak flags.".into()
+            }
+        });
+    }
+    if let Some(sel) = apply_profile_name {
+        match sel {
+            None => {
+                app.profiles.active = None;
+                if !app.safe_mode && !app.offline() {
+                    app.profiles.save();
+                }
+            }
+            Some(name) => {
+                if let Some(prof) = app.profiles.get(&name).cloned() {
+                    app.views.params.clear_all();
+                    app.views.params.restore(&prof.parameters);
+                    app.params_text = prof.raw_args;
+                    app.views.params.set_command(prof.command_enabled);
+                    app.use_be = prof.use_be;
+                    app.profiles.active = Some(prof.name.clone());
+                    if let Some(preset_name) = prof.preset_name {
+                        if app.presets.iter().any(|pr| pr.name == preset_name) {
+                            app.active_preset = Some(preset_name);
+                            mods_page::apply_preset(app);
+                            app.recompute_mod_graph();
+                        }
+                    }
+                    if !app.safe_mode && !app.offline() {
+                        app.profiles.save();
+                    }
+                    app.push_log(format!("Loaded launch profile \"{}\".", prof.name));
+                }
+            }
+        }
+    }
+    if save_active {
+        if let Some(active) = app.profiles.active.clone() {
+            let prof = crate::profiles::LaunchProfile {
+                name: active.clone(),
+                parameters: app.views.params.snapshot(),
+                raw_args: app.params_text.clone(),
+                command_enabled: app.views.params.command_enabled(),
+                use_be: app.use_be,
+                preset_name: app.active_preset.clone(),
+            };
+            if let Err(e) = app.profiles.upsert(prof) {
+                app.fail(e);
+            } else if !app.safe_mode && !app.offline() {
+                app.profiles.save();
+                app.push_log(format!("Saved launch profile \"{active}\"."));
+            }
+        } else {
+            app.profile_new_open = true;
+            app.profile_new_name.clear();
+        }
+    }
+    if delete_active {
+        if let Some(active) = app.profiles.active.clone() {
+            if app.profiles.delete(&active) {
+                if !app.safe_mode && !app.offline() {
+                    app.profiles.save();
+                }
+                app.push_log(format!("Deleted launch profile \"{active}\"."));
+            }
+        }
+    }
+    if app.profile_new_open {
+        let mut open = app.profile_new_open;
+        let mut saved = false;
+        egui::Window::new("New launch profile")
+            .open(&mut open)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label("Profile name (saves launch parameters, BattlEye toggle, and optional preset):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.profile_new_name)
+                        .hint_text("e.g. PvP High FPS")
+                        .desired_width(260.),
+                );
+                ui.checkbox(&mut app.profile_link_preset, "Link current mod preset");
+                ui.horizontal(|ui| {
+                    if ui.button("Save profile").clicked() {
+                        let prof = crate::profiles::LaunchProfile {
+                            name: app.profile_new_name.clone(),
+                            parameters: app.views.params.snapshot(),
+                            raw_args: app.params_text.clone(),
+                            command_enabled: app.views.params.command_enabled(),
+                            use_be: app.use_be,
+                            preset_name: if app.profile_link_preset {
+                                app.active_preset.clone()
+                            } else {
+                                None
+                            },
+                        };
+                        match app.profiles.upsert(prof) {
+                            Ok(()) => {
+                                if !app.safe_mode && !app.offline() {
+                                    app.profiles.save();
+                                }
+                                app.push_log(format!(
+                                    "Created launch profile \"{}\".",
+                                    app.profiles.active.as_deref().unwrap_or_default()
+                                ));
+                                app.profile_new_name.clear();
+                                saved = true;
+                            }
+                            Err(e) => app.fail(e),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        saved = true;
+                    }
+                });
+            });
+        app.profile_new_open = open && !saved;
+    }
 }
 pub(super) fn steam_link(ui: &egui::Ui, app: &LauncherApp, url: &str) {
     let url = if app.views.steam_links {
@@ -1184,5 +1433,30 @@ mod tests {
         assert_eq!(p.arguments(), ["-window", "-noPause"]);
         p.values[2] = "Player".into();
         assert_eq!(p.arguments(), ["-window", "-name=Player", "-noPause"]);
+    }
+    #[test]
+    fn performance_fields_append_without_shifting_existing_indices() {
+        assert_eq!(FIELDS[12].0, "password");
+        assert_eq!(FIELDS[14].0, "noPause");
+        assert_eq!(FIELDS[15].0, "cpuCount");
+        assert_eq!(FIELDS[16].0, "noSplash");
+        assert_eq!(FIELDS[17].0, "skipIntro");
+        assert_eq!(FIELDS[18].0, "noborder");
+        assert_eq!(FIELDS[19].0, "malloc");
+        let mut p = Parameters::default();
+        p.apply_entries(
+            &[
+                (15, "8".into()),
+                (16, String::new()),
+                (17, String::new()),
+                (18, String::new()),
+                (19, "system".into()),
+            ],
+            false,
+        );
+        assert_eq!(
+            p.arguments(),
+            ["-cpuCount=8", "-noSplash", "-skipIntro", "-noborder", "-malloc=system"]
+        );
     }
 }

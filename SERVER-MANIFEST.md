@@ -32,3 +32,28 @@ The example uses reserved documentation addresses and illustrative Unix timestam
 ```
 
 The launcher accepts up to 16 MiB of decoded JSON, with no separate mod count cap. IDs are unique unsigned integers in exact client load order. The launcher checks the game endpoint, query port, schema, lifetime, count and the relative order of all received IDs. An ordinary complete reply must match. For overflow, the manifest may fill missing records and extend the server's published list. Every chosen mod still passes through Steam and local file verification.
+
+## Optional verified server card
+
+Server owners can attach an optional `"card"` object inside the same schema-1 manifest to show players verified community info right inside Join Review and on expanded server rows. Leave the flags off to produce the exact minimal format above.
+
+```powershell
+.\Publish-DayZMods.ps1 -ServerIp 192.0.2.1 -GamePort 2302 -QueryPort 27016 -IdFile '.\client-ids.txt' -OutputFile 'C:\Web\dayz\mods.json' `
+  -Tagline 'Vanilla+ Chernarus · Active admins · 1PP' `
+  -Discord 'https://discord.gg/example' `
+  -Website 'https://server.example' `
+  -WipeSchedule 'First Friday monthly' `
+  -LastWipe '2026-12-04' `
+  -NextWipe '2027-01-01' `
+  -Rules @('No cheating or exploiting','Respect safe zones','No base blocking')
+```
+
+| Field | Limit | Validation |
+|---|---|---|
+| `tagline` | 140 chars | Plain text, control characters stripped |
+| `discord` | 256 chars | Must be `https://discord.gg/...`, `https://discord.com/invite/...`, or `https://discordapp.com/invite/...` |
+| `website` | 256 chars | Must be a public `https://` URL without credentials |
+| `wipeSchedule`, `lastWipe`, `nextWipe` | 64 chars each | Plain text, control characters stripped |
+| `rules` | Up to 8 lines, 120 chars each | Plain text, control characters stripped |
+
+Invalid card fields are ignored without blocking the server's mod list. Server cards are only accepted from a user-pinned manifest URL and are never read from untrusted server names or tags.

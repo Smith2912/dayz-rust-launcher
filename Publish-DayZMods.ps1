@@ -8,10 +8,23 @@ param(
     [Parameter(Mandatory,ParameterSetName='Folders')][string]$Mod,
     [Parameter(Mandatory,ParameterSetName='Ids')][string]$IdFile,
     [Parameter(Mandatory)][string]$OutputFile,
-    [ValidateRange(1,168)][int]$ValidHours=24
+    [ValidateRange(1,168)][int]$ValidHours=24,
+    [string]$Tagline='',
+    [string]$Discord='',
+    [string]$Website='',
+    [string]$WipeSchedule='',
+    [string]$LastWipe='',
+    [string]$NextWipe='',
+    [string[]]$Rules=@()
 )
 $ErrorActionPreference='Stop'
 if ($ServerIp.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {throw 'Expected an IPv4 address.'}
+if ($Discord -and $Discord -notmatch '^https://(discord\.gg/|discord(app)?\.com/invite/)[^\s]+$') {
+    throw 'Discord URL must use https://discord.gg/ or https://discord.com/invite/.'
+}
+if ($Website -and $Website -notmatch '^https://[^\s]+$') {
+    throw 'Website URL must use https://.'
+}
 $ids=[Collections.Generic.List[UInt64]]::new()
 $seen=[Collections.Generic.HashSet[UInt64]]::new()
 function Add-ClientWorkshopItem([string]$Number) {
@@ -40,14 +53,28 @@ if ($PSCmdlet.ParameterSetName -eq 'Ids') {
 if (!$ids.Count) {throw 'No client mods supplied.'}
 $now=[DateTimeOffset]::UtcNow
 $server="{0}:{1}" -f $ServerIp,$GamePort
-$payload=[ordered]@{
+$payloadObj=[ordered]@{
     schema=1
     server=$server
     queryPort=$QueryPort
     generatedAt=$now.ToUnixTimeSeconds()
     expiresAt=$now.AddHours($ValidHours).ToUnixTimeSeconds()
     mods=$ids.ToArray()
-} | ConvertTo-Json -Depth 3 -Compress
+}
+$card=[ordered]@{}
+if ($Tagline.Trim()) { $card.tagline=$Tagline.Trim() }
+if ($Discord.Trim()) { $card.discord=$Discord.Trim() }
+if ($Website.Trim()) { $card.website=$Website.Trim() }
+if ($WipeSchedule.Trim()) { $card.wipeSchedule=$WipeSchedule.Trim() }
+if ($LastWipe.Trim()) { $card.lastWipe=$LastWipe.Trim() }
+if ($NextWipe.Trim()) { $card.nextWipe=$NextWipe.Trim() }
+$cleanRules=@($Rules | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($cleanRules.Count -gt 0) {
+    if ($cleanRules.Count -gt 8) { throw 'At most 8 rules entries are supported.' }
+    $card.rules=$cleanRules
+}
+if ($card.Count -gt 0) { $payloadObj.card=$card }
+$payload=$payloadObj | ConvertTo-Json -Depth 4 -Compress
 if ($payload.Length -gt 16MB){throw 'Manifest exceeds 16 MiB.'}
 $target=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
 if ([IO.Path]::GetExtension($target) -ne '.json'){throw 'Choose a .json output file.'}

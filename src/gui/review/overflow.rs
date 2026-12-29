@@ -96,6 +96,8 @@ pub(super) fn complete_records(rules: &[Rule]) -> Option<super::Requirements> {
         status: ListStatus::TailCut,
         verified: false,
         overflow: false,
+        card: None,
+        diff: None,
     })
 }
 

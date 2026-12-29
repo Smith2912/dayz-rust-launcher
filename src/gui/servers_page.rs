@@ -230,6 +230,8 @@ fn row(
     watch_auto_join: &mut bool,
     watch_action: &mut Option<(ServerRow, bool)>,
     note_changed: &mut bool,
+    card_cache: &mut rustc_hash::FxHashMap<(String, u32), Option<super::review::ServerCard>>,
+    open_url: &mut Option<String>,
     buf: &mut String,
 ) -> (bool, bool) {
     use std::fmt::Write;
@@ -400,6 +402,56 @@ fn row(
             watch_action,
             note_changed,
         );
+        let cached_card = card_cache
+            .entry((s.ip.clone(), s.port))
+            .or_insert_with(|| super::review::cached_card(s))
+            .clone();
+        if let Some(card) = cached_card {
+            let pill = rect(247., detail.top() + 20., 112., 26.);
+            let resp = hit(ui, pill, ("owner-card-pill", i));
+            ui.painter().rect_filled(
+                pill,
+                0.,
+                if resp.hovered() {
+                    Color32::from_rgb(0x19, 0x52, 0x3A)
+                } else {
+                    Color32::from_rgb(0x11, 0x3A, 0x29)
+                },
+            );
+            border(ui, pill, Color32::from_rgb(0x00, 0xD0, 0x84));
+            ui.painter().display_text(
+                pill.center() - vec2(0., 0.5),
+                Align2::CENTER_CENTER,
+                "Owner Info ↗",
+                FontId::proportional(12.5),
+                Color32::from_rgb(0x88, 0xFF, 0xCC),
+            );
+            let mut tip_lines = Vec::new();
+            if let Some(tag) = &card.tagline {
+                tip_lines.push(tag.clone());
+            }
+            if let Some(ws) = &card.wipe_schedule {
+                tip_lines.push(format!("Wipe: {ws}"));
+            }
+            if let Some(nw) = &card.next_wipe {
+                tip_lines.push(format!("Next wipe: {nw}"));
+            }
+            for rule in card.rules.iter().take(3) {
+                tip_lines.push(format!("• {rule}"));
+            }
+            let clicked = if tip_lines.is_empty() {
+                resp.clicked()
+            } else {
+                resp.on_hover_text(tip_lines.join("\n")).clicked()
+            };
+            if clicked {
+                if let Some(u) = card.discord.or(card.website) {
+                    *open_url = Some(u);
+                } else {
+                    *open = true;
+                }
+            }
+        }
         let y = detail.top() + 32.;
         text(ui, 416., y, "Mods:", 14., MUTED);
         text(
@@ -1218,6 +1270,83 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                     }
                     y + 128.
                 };
+                let mut top = top;
+                if let Some(card) = req.and_then(|r| r.card.as_ref()) {
+                    let has_wipe = card.wipe_schedule.is_some()
+                        || card.last_wipe.is_some()
+                        || card.next_wipe.is_some();
+                    let rules_shown = card.rules.len().min(6);
+                    let card_h = 34.
+                        + if card.tagline.is_some() { 20. } else { 0. }
+                        + if has_wipe { 20. } else { 0. }
+                        + rules_shown as f32 * 17.
+                        + 12.;
+                    let card_r = rect(x + 7., top, w - 14., card_h);
+                    panel(ui, card_r, Color32::from_rgb(0x10, 0x20, 0x1A));
+                    border(ui, card_r, Color32::from_rgb(0x00, 0xD0, 0x84));
+                    text(
+                        ui,
+                        card_r.left() + 12.,
+                        card_r.top() + 17.,
+                        "VERIFIED OWNER CARD",
+                        12.,
+                        Color32::from_rgb(0x88, 0xFF, 0xCC),
+                    );
+                    let mut btn_x = card_r.right() - 10.;
+                    if let Some(site) = &card.website {
+                        btn_x -= 92.;
+                        if button(
+                            ui,
+                            rect(btn_x, card_r.top() + 6., 86., 24.),
+                            "Website ↗",
+                            false,
+                        ) {
+                            super::pages::steam_link(ui, app, site);
+                        }
+                    }
+                    if let Some(disc) = &card.discord {
+                        btn_x -= 92.;
+                        if button(
+                            ui,
+                            rect(btn_x, card_r.top() + 6., 86., 24.),
+                            "Discord ↗",
+                            false,
+                        ) {
+                            super::pages::steam_link(ui, app, disc);
+                        }
+                    }
+                    let mut cy = card_r.top() + 36.;
+                    if let Some(tag) = &card.tagline {
+                        text(ui, card_r.left() + 12., cy, tag, 13.5, WHITE);
+                        cy += 20.;
+                    }
+                    if has_wipe {
+                        let mut wp = Vec::new();
+                        if let Some(s) = &card.wipe_schedule {
+                            wp.push(format!("Wipe: {s}"));
+                        }
+                        if let Some(s) = &card.last_wipe {
+                            wp.push(format!("Last: {s}"));
+                        }
+                        if let Some(s) = &card.next_wipe {
+                            wp.push(format!("Next: {s}"));
+                        }
+                        text(ui, card_r.left() + 12., cy, wp.join(" · "), 12.5, MUTED);
+                        cy += 20.;
+                    }
+                    for (ri, rule) in card.rules.iter().take(6).enumerate() {
+                        text(
+                            ui,
+                            card_r.left() + 12.,
+                            cy,
+                            format!("{}. {rule}", ri + 1),
+                            12.,
+                            TEXT,
+                        );
+                        cy += 17.;
+                    }
+                    top += card_h + 10.;
+                }
                 panel(ui, rect(x, top, w, 42.), LINE);
                 text(
                     ui,
@@ -1227,8 +1356,41 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                     14.,
                     TEXT,
                 );
+                let active_diff = req.and_then(|r| r.diff.as_ref());
+                if let Some(diff) = active_diff {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let msg = diff.summary(now_secs);
+                    let col = if diff.is_empty() {
+                        Color32::from_rgb(0x88, 0xFF, 0xCC)
+                    } else {
+                        Color32::from_rgb(0xFF, 0xC6, 0x5C)
+                    };
+                    let drect = ui.painter().display_text(
+                        pos2(r.right() - 12., top + 21.),
+                        Align2::RIGHT_CENTER,
+                        &msg,
+                        FontId::proportional(12.5),
+                        col,
+                    );
+                    if !diff.removed.is_empty() {
+                        let rem = format!(
+                            "Removed since last join: {}",
+                            diff.removed
+                                .iter()
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        ui.interact(drect, ui.id().with("diff-tip"), Sense::hover())
+                            .on_hover_text(rem);
+                    }
+                }
                 if let Some(req)=req{
-                    let count=req.items.len().max(1);
+                    let extra_removed = usize::from(active_diff.is_some_and(|d| !d.removed.is_empty()));
+                    let count=req.items.len().max(1) + extra_removed;
                     panel(ui,rect(x,top+42.,w,32.*count as f32),Color32::from_gray(35));
                     if req.items.is_empty(){text(ui,x+14.,top+58.,if ready{"No additional Workshop mods required"}else{"No usable mod records received"},14.,TEXT);}
                     let first=((ui.clip_rect().top()-top-42.)/32.).floor().max(0.) as usize;
@@ -1237,11 +1399,43 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         if cy+16.<ui.clip_rect().top(){continue}
                         if cy-16.>ui.clip_rect().bottom(){break}
                         let state=match item.id{None=>"ID unavailable",Some(_) if matches!(status,Some(ListStatus::SteamUnavailable{first,..}) if i==first)=>"Unverified",Some(id) if app.steam.busy(id)=>"Downloading…",Some(id) if missing.contains(&id)=>"Not installed",_=>"Installed"};
-                        ui.painter().with_clip_rect(rect(x+10.,cy-15.,w-235.,30.)).display_text(pos2(x+14.,cy),Align2::LEFT_CENTER,&item.name,FontId::proportional(14.),TEXT);
+                        let pill_kind = item.id.and_then(|id| {
+                            let d = active_diff?;
+                            if d.added.contains(&id) {
+                                Some(("NEW", Color32::from_rgb(0x11, 0x3A, 0x29), Color32::from_rgb(0x00, 0xD0, 0x84)))
+                            } else if d.updated.contains(&id) {
+                                Some(("UPDATED", Color32::from_rgb(0x52, 0x34, 0x0A), Color32::from_rgb(0xE0, 0xA8, 0x2E)))
+                            } else {
+                                None
+                            }
+                        });
+                        let name_pad = if pill_kind.is_some() { 315. } else { 235. };
+                        ui.painter().with_clip_rect(rect(x+10.,cy-15.,(w-name_pad).max(60.),30.)).display_text(pos2(x+14.,cy),Align2::LEFT_CENTER,&item.name,FontId::proportional(14.),TEXT);
+                        if let Some((plabel, pfill, pstroke)) = pill_kind {
+                            let pw = if plabel == "NEW" { 42. } else { 68. };
+                            let pr = rect(r.right() - 220. - pw, cy - 9., pw, 18.);
+                            ui.painter().rect_filled(pr, 3., pfill);
+                            border(ui, pr, pstroke);
+                            ui.painter().display_text(pr.center() - vec2(0., 0.5), Align2::CENTER_CENTER, plabel, FontId::proportional(10.5), WHITE);
+                        }
                         text(ui,r.right()-210.,cy,state,14.,if state=="Installed"{TEXT}else{RED_HOVER});
                         if let Some(id)=item.id{
                             if button(ui,rect(r.right()-90.,cy-13.,82.,26.),"Workshop",false){super::pages::steam_link(ui,app,&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));}
                         }
+                    }
+                    if let Some(diff) = active_diff.filter(|d| !d.removed.is_empty()) {
+                        let ry = top + 58. + 32. * req.items.len().max(1) as f32;
+                        let txt = format!(
+                            "Removed since last join ({}): {}",
+                            diff.removed.len(),
+                            diff.removed
+                                .iter()
+                                .take(6)
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        text(ui, x + 14., ry, txt, 12.5, MUTED);
                     }
                     ui.allocate_space(vec2(w,top+42.+count as f32*32.-(y+72.)));
                 }else{
@@ -1817,6 +2011,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let mut fav_changed = false;
     let mut note_changed = false;
     let mut watch_action: Option<(ServerRow, bool)> = None;
+    let mut open_url: Option<String> = None;
     let visible = {
         let _ = app.browser.visible_cached_with(
             &app.servers,
@@ -1903,6 +2098,8 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut app.watch_auto_join,
                     &mut watch_action,
                     &mut note_changed,
+                    &mut app.browser.card_cache,
+                    &mut open_url,
                     &mut scratch,
                 );
                 if toggled {
@@ -1922,6 +2119,9 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     app.browser.restore_cached_visible(visible);
     if note_changed {
         app.browser.bump_rev();
+    }
+    if let Some(url) = open_url {
+        super::pages::steam_link(ui, app, &url);
     }
     if let Some((target_row, start)) = watch_action {
         if start {
