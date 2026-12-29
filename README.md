@@ -10,6 +10,10 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
+- **Back up keybinds, HUD, and video settings in one click.** Open **Game Config…** on the **Parameters** page (or in **Options**) to save and restore named snapshots of your DayZ controls and settings before major patches or experiments. Logs and character saves are skipped automatically.
+- **Safe FPS and graphics tweaker with automatic backup.** Tune view distance, object distance, scene detail, shadows, field of view (with live widescreen readout), head bob, mouse smoothing, VSync, PostFX, and FXAA with sliders or **Competitive FPS**, **Balanced**, and **High Quality** presets. Every change backs up your original and previous settings first while leaving your resolution and player name untouched.
+- **Import official `.html` mod lists and drag-and-drop anywhere.** Drop a `.html`, `.preset2`, or `.txt` mod list right onto the launcher window to load it into **Mods**—or straight into the server Join screen if it's open—preserving the exact mod order.
+- **Compact Pro server rows and optional accent themes.** Switch on **Compact Pro server table** under **Options → Appearance & Layout** to fit roughly 40% more servers on screen at once, or swap between **DayZ Red**, **Tactical Olive**, **Frostline Cyan**, and **Amber Night**.
 - **Organize favorites into collections, track playtime, and count down wipes.** Expand any server to assign it to a collection (filterable right from the **Favorites** bar or with `group:` / `col:` search tokens), jot down a wipe date (`YYYY-MM-DD`) for an automatic countdown badge, and see your total local playtime, session count, and crash history (`played` search token).
 - **Compare two servers side by side.** Click **Compare** on two expanded servers to see ping, players, in-game time, playtime, wipe schedule, shared mods, unique extra mods, and missing mods side by side—with one-click **Join A / Join B**.
 - **One-click Rejoin after a crash or kick.** When the crash helper pops up after DayZ exits unexpectedly, click **Rejoin Server** to jump straight back into your last server without hunting for it again.
@@ -69,7 +73,7 @@ Click any screenshot to see it full size.
 | What you want to do | Official DayZ launcher (vanilla) | DayZ Rust Launcher |
 |---|---|---|
 | Join a modded server | Choose whether to set up the server’s mods or keep your current selection. | Click **Join**. If everything checks out, DayZ starts with that server’s mods. Your saved selection stays intact. |
-| Use a list a friend sent you | Import the file your friend exported from the official launcher (`.html`). | Import a saved DayZ mod list (`.preset2`) or a text file of Workshop links. |
+| Use a list a friend sent you | Import the file your friend exported from the official launcher (`.html`). | Import `.html`, `.preset2`, or `.txt` Workshop links—or just drag and drop the file straight onto the window. |
 | Deal with a server that can’t send its whole mod list | The launcher warns that required mods may be missing. | Review the mods the server did send, check a previous setup or import the owner’s list. |
 | Finding servers & friends | Basic text search and dropdown filters. | Type quick tags (`map:sakhal ping:<80 1pp friend`) or abbreviations (`skhl`, `wwpve`), see live friend badges right on rows, keep private notes and view local player-count charts. |
 | Full servers & crashes | Refresh manually and read raw crash logs yourself. | Opt-in open-slot watcher with chime/taskbar alert (and optional auto-join), plus a plain-English crash/kick helper with one-click mod repair. |
@@ -99,7 +103,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 *I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.8.0 keeps the v0.2.0 speed baseline** (`~0.17–0.30 ms` search/filter/sort across `9,513` servers, `7 ns` cached frames).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.9.0 keeps the v0.2.0 speed baseline** (`~0.16–0.27 ms` search/filter/sort across `9,513` servers, `7 ns` cached frames).
 - **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
 - **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 

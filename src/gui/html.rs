@@ -7,7 +7,7 @@
 
 use eframe::egui;
 
-use crate::gui::{RED, TEXT};
+use crate::gui::{accent, TEXT};
 
 /// Inline formatting inherited down the tree.
 #[derive(Clone, Default)]
@@ -386,7 +386,7 @@ fn open_url(url: &str) {
 fn format_for(style: &Style, base_size: f32) -> egui::text::TextFormat {
     let size = style.size.unwrap_or(base_size);
     let color = style.color.unwrap_or(if style.link.is_some() {
-        RED
+        accent()
     } else if style.bold {
         egui::Color32::from_rgb(235, 235, 235)
     } else {
@@ -402,7 +402,7 @@ fn format_for(style: &Style, base_size: f32) -> egui::text::TextFormat {
         color,
         italics: style.italic,
         underline: if style.link.is_some() {
-            egui::Stroke::new(1.0_f32, RED)
+            egui::Stroke::new(1.0_f32, accent())
         } else {
             egui::Stroke::NONE
         },
@@ -507,7 +507,7 @@ fn display_paragraph(
             }
             let style = &spans[*idx].style;
             let color = style.color.unwrap_or(if style.link.is_some() {
-                RED
+                accent()
             } else {
                 egui::Color32::from_gray(204)
             });

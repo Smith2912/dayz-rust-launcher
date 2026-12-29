@@ -6,6 +6,7 @@
 
 mod bincache;
 mod cleaner;
+mod dayz_config;
 mod diagnostics;
 mod executor;
 mod gui;

@@ -2,6 +2,12 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
+## v0.9.0 — DayZ Config & Keybind Manager, Visual Tweaker & Power-User UI
+- **`Documents\DayZ` config & keybind snapshot manager (`src/dayz_config.rs`):** Discovers the user's real Documents folder via Windows Shell registry keys, saves named snapshots of `DayZ.cfg`, `*_settings.DayZProfile`, and `*.dayz_preset_*.xml` keybinds (excluding logs and `chars.DayZProfile`) under `%LOCALAPPDATA%\dayz-launcher-rs\config-snapshots-v1`, creates automatic `auto-backup-original` / `auto-backup-latest` backups before every edit or restore, and supports safe atomic restore.
+- **Safe visual FPS & graphics tweaker:** Losslessly updates `viewDistance`, `preferredObjectViewDistance`, `sceneComplexity`, `shadowZDistance`, `fov` (with 16:9 horizontal readout), `headBob`, `mouseSmoothing`, `VSync`, `PostFX`, and `FXAA` while preserving comments, line endings, resolution, and player name. Includes **Competitive FPS**, **Balanced**, and **High Quality** presets (preserving current FOV).
+- **Official `.html` preset import & drag-and-drop:** Added `presets::parse_html_preset` for Bohemia `.html` mod exports (preserving exact `ModContainer` order) across **Mods → Preset → Import** and **Server Join Review**, plus full-window drag-and-drop overlay and import.
+- **Compact Pro server table & accent themes:** Added `compact_servers` (30px rows) and `accent_theme` (`DayZ Red`, `Tactical Olive`, `Frostline Cyan`, `Amber Night`) persisted in `ui.json`, applied live across launcher chrome while keeping semantic error/warning indicators on red.
+
 ## v0.8.0 — Server Organization, Comparison & Playtime / Mod Updates
 - **Favorite server collections, wipe countdowns & local playtime tracker:** Extended `server-intel-v1.json` (backward compatible via `#[serde(default)]`) with per-server collections (`group:` / `col:` tokens + clickable pills on **Favorites**), `YYYY-MM-DD` wipe-date countdown badges, and local playtime/session/crash tracking (`played` token) recorded automatically between `GameSeen` and `Exited`.
 - **Side-by-side server compare:** Pin up to 2 servers via **Compare** on expanded rows to inspect map, players, ping, time, playtime, wipe, shared mods, unique mod IDs, and missing mods with **Join A**, **Join B**, **Swap**, and **Clear**.

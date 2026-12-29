@@ -32,7 +32,10 @@ const CASES: &[&str] = &[
     "lan",
     "options-menu",
     "options",
+    "options-bottom",
     "options-mods",
+    "config-modal",
+    "servers-compact",
     "play-menu",
     "news",
     "news-top",
@@ -135,7 +138,9 @@ impl Run {
                 }
                 "battleye" => Page::BattlEye,
                 "dlc" => Page::Dlc,
-                "options" | "options-mods" | "play-menu" => Page::Options,
+                "options" | "options-bottom" | "options-mods" | "config-modal" | "play-menu" => {
+                    Page::Options
+                }
                 "mods" | "mod-detail" | "mod-actions" | "mods-menu" | "mods-list"
                 | "mod-expanded" | "presets" | "preset-save-as" => Page::Mods,
                 _ => Page::Servers,
@@ -162,6 +167,23 @@ impl Run {
                 })
                 .cloned();
             app.views.mods_options = matches!(name, "options-mods" | "play-menu");
+            app.views.compact_servers = name == "servers-compact";
+            let demo_theme = if name == "servers-compact" {
+                pages::AccentTheme::FrostlineCyan
+            } else {
+                pages::AccentTheme::DayzRed
+            };
+            app.views.accent_theme = demo_theme;
+            set_accent(ctx, demo_theme);
+            if name == "config-modal" {
+                app.config_modal_open = true;
+                app.config_modal_tab = 0;
+                app.config_loaded_info = None;
+                app.config_notice = None;
+                app.config_visual = crate::dayz_config::VisualConfig::default();
+            } else {
+                app.config_modal_open = false;
+            }
             app.views.options_menu = name == "options-menu";
             app.views.play_menu = name == "play-menu";
             app.preset_open = matches!(name, "presets" | "preset-save-as");
@@ -175,7 +197,9 @@ impl Run {
                 let tab = match name {
                     "recent" => ServerList::Recent,
                     "friends" => ServerList::Friends,
-                    "official" | "filters" | "sort-menu" | "sort" => ServerList::Official,
+                    "official" | "filters" | "sort-menu" | "sort" | "servers-compact" => {
+                        ServerList::Official
+                    }
                     "community" => ServerList::Community,
                     "lan" | "options-menu" => ServerList::Lan,
                     _ => ServerList::Favorites,
@@ -267,6 +291,7 @@ pub(super) fn scroll(area: egui::ScrollArea, run: Option<&Run>) -> egui::ScrollA
         Some("news-end" | "news-detail") => area.vertical_scroll_offset(231.),
         Some("parameters-client") => area.vertical_scroll_offset(215.),
         Some("parameters-end") => area.vertical_scroll_offset(48.),
+        Some("options-bottom") => area.vertical_scroll_offset(500.),
         Some("news" | "news-top" | "news-closed" | "article-close") => {
             area.vertical_scroll_offset(0.)
         }

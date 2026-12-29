@@ -71,23 +71,122 @@ fn extract_tag(xml: &str, tag: &str) -> Option<String> {
 
 /// Accept one complete list. Never silently skip unparseable entries.
 pub fn import_ids(path: &Path) -> anyhow::Result<Vec<String>> {
-    use anyhow::{ensure, Context};
+    use anyhow::ensure;
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("html") || s.eq_ignore_ascii_case("htm"))
+    {
+        return parse_html_preset(&std::fs::read_to_string(path)?);
+    }
     if path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("txt"))
     {
         return parse_workshop_list(&std::fs::read_to_string(path)?);
     }
-    let preset = load_preset_file(path).context("Invalid DayZ preset")?;
-    ensure!(
-        preset.ids.iter().all(|s| match AddonId::parse(s) {
-            Some(AddonId::Steam(id)) => id != 0,
-            Some(AddonId::Local(path)) => !path.trim().is_empty(),
-            None => false,
-        }),
-        "Invalid preset entry"
-    );
-    Ok(preset.ids)
+    if let Some(preset) = load_preset_file(path) {
+        ensure!(
+            preset.ids.iter().all(|s| match AddonId::parse(s) {
+                Some(AddonId::Steam(id)) => id != 0,
+                Some(AddonId::Local(path)) => !path.trim().is_empty(),
+                None => false,
+            }),
+            "Invalid preset entry"
+        );
+        return Ok(preset.ids);
+    }
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        let head = raw.trim_start_matches('\u{feff}').trim_start();
+        let lower_head: String = head.chars().take(16).collect::<String>().to_ascii_lowercase();
+        if lower_head.starts_with("<!doctype") || lower_head.starts_with("<html") {
+            return parse_html_preset(&raw);
+        }
+    }
+    anyhow::bail!("Invalid DayZ preset")
+}
+
+fn extract_workshop_ids_from_html_chunk(
+    chunk: &str,
+    ids: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<u64>,
+) -> anyhow::Result<()> {
+    let lower = chunk.to_ascii_lowercase();
+    let needle = "steamcommunity.com/sharedfiles/filedetails/";
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(needle) {
+        let after = &chunk[from + rel + needle.len()..];
+        let after_low = &lower[from + rel + needle.len()..];
+        from += rel + needle.len();
+        let Some(qpos) = after.find('?') else {
+            continue;
+        };
+        let query = after[qpos + 1..].split(['"', '\'', '<', '>', ' ', '\r', '\n', '\t']).next().unwrap_or("");
+        let query_low = after_low[qpos + 1..].split(['"', '\'', '<', '>', ' ', '\r', '\n', '\t']).next().unwrap_or("");
+        let mut raw_id = None;
+        for (pair, pair_low) in query.split(['&', ';']).zip(query_low.split(['&', ';'])) {
+            if pair_low.starts_with("id=") {
+                raw_id = Some(&pair[3..]);
+                break;
+            }
+            if pair_low.starts_with("amp;id=") {
+                raw_id = Some(&pair[7..]);
+                break;
+            }
+        }
+        let Some(raw) = raw_id else {
+            continue;
+        };
+        let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let id = digits
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("Invalid Workshop ID in HTML preset: {digits}"))?;
+        anyhow::ensure!(id != 0, "Invalid Workshop ID 0 in HTML preset");
+        if seen.insert(id) {
+            ids.push(format!("steam:{id}"));
+        }
+    }
+    Ok(())
+}
+
+/// Parses Bohemia's official DayZ/Arma Launcher `.html` preset export in exact
+/// order. Prefers `<tr data-type="ModContainer">` rows when present.
+pub fn parse_html_preset(input: &str) -> anyhow::Result<Vec<String>> {
+    let clean = input.trim_start_matches('\u{feff}');
+    let lower = clean.to_ascii_lowercase();
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if lower.contains("modcontainer") {
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find("<tr") {
+            let tag_start = pos + rel;
+            let Some(gt_rel) = lower[tag_start..].find('>') else {
+                break;
+            };
+            let tag_end = tag_start + gt_rel + 1;
+            let open_tag = &lower[tag_start..tag_end];
+            if open_tag.contains("data-type=\"modcontainer\"")
+                || open_tag.contains("data-type='modcontainer'")
+            {
+                let row_end = lower[tag_end..]
+                    .find("</tr>")
+                    .map(|r| tag_end + r)
+                    .unwrap_or(clean.len());
+                extract_workshop_ids_from_html_chunk(&clean[tag_end..row_end], &mut ids, &mut seen)?;
+                pos = row_end;
+            } else {
+                pos = tag_end;
+            }
+        }
+    }
+    if ids.is_empty() {
+        extract_workshop_ids_from_html_chunk(clean, &mut ids, &mut seen)?;
+    }
+    anyhow::ensure!(!ids.is_empty(), "No Steam Workshop IDs found in HTML preset");
+    Ok(ids)
 }
 fn parse_workshop_list(input: &str) -> anyhow::Result<Vec<String>> {
     use anyhow::{ensure, Context};
@@ -330,5 +429,19 @@ mod tests {
         let code = crate::packcode::encode(Some("Squad"), &[1559212036, 1565871491]).unwrap();
         let ids = parse_workshop_list(&code).unwrap();
         assert_eq!(ids, vec!["steam:1559212036", "steam:1565871491"]);
+    }
+    #[test]
+    fn parses_official_html_preset_in_exact_order() {
+        let html = "\u{feff}<!DOCTYPE html><html><body><table>
+            <tr data-type=\"ModContainer\"><td data-type=\"DisplayName\">CF</td><td><a href=\"https://steamcommunity.com/sharedfiles/filedetails/?id=1559212036&amp;searchtext=\" data-type=\"Link\">CF</a></td></tr>
+            <tr data-type=\"ModContainer\"><td data-type=\"DisplayName\">Dup</td><td><a href=\"https://steamcommunity.com/sharedfiles/filedetails/?id=1559212036\">CF</a></td></tr>
+            <tr data-type=\"ModContainer\"><td data-type=\"DisplayName\">Expansion</td><td><a href=\"http://steamcommunity.com/sharedfiles/filedetails/?id=2116157322&searchtext=exp\">Exp</a></td></tr>
+            </table><a href=\"https://steamcommunity.com/sharedfiles/filedetails/?id=999999\">Footer</a></body></html>";
+        let ids = parse_html_preset(html).unwrap();
+        assert_eq!(ids, vec!["steam:1559212036", "steam:2116157322"]);
+        let plain_html = "<a href=\"https://steamcommunity.com/sharedfiles/filedetails/?id=2545327648\">Dabs</a>";
+        assert_eq!(parse_html_preset(plain_html).unwrap(), vec!["steam:2545327648"]);
+        assert!(parse_html_preset("<html><body>no mods here</body></html>").is_err());
+        assert!(parse_html_preset("<a href=\"https://steamcommunity.com/sharedfiles/filedetails/?id=0\">bad</a>").is_err());
     }
 }

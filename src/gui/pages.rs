@@ -30,6 +30,61 @@ impl NetworkSpeed {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AccentTheme {
+    #[default]
+    DayzRed = 0,
+    TacticalOlive = 1,
+    FrostlineCyan = 2,
+    AmberNight = 3,
+}
+
+impl AccentTheme {
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::TacticalOlive,
+            2 => Self::FrostlineCyan,
+            3 => Self::AmberNight,
+            _ => Self::DayzRed,
+        }
+    }
+    pub fn index(self) -> usize {
+        self as usize
+    }
+    pub fn primary(self) -> Color32 {
+        match self {
+            Self::DayzRed => RED,
+            Self::TacticalOlive => Color32::from_rgb(0x6D, 0x8A, 0x3E),
+            Self::FrostlineCyan => Color32::from_rgb(0x1E, 0x88, 0xA8),
+            Self::AmberNight => Color32::from_rgb(0xC2, 0x7A, 0x1A),
+        }
+    }
+    pub fn hover(self) -> Color32 {
+        match self {
+            Self::DayzRed => RED_HOVER,
+            Self::TacticalOlive => Color32::from_rgb(0x88, 0xAC, 0x4E),
+            Self::FrostlineCyan => Color32::from_rgb(0x2F, 0xA8, 0xCC),
+            Self::AmberNight => Color32::from_rgb(0xE0, 0x98, 0x2E),
+        }
+    }
+    pub fn border(self) -> Color32 {
+        match self {
+            Self::DayzRed => Color32::from_rgb(130, 35, 35),
+            Self::TacticalOlive => Color32::from_rgb(88, 112, 48),
+            Self::FrostlineCyan => Color32::from_rgb(24, 108, 134),
+            Self::AmberNight => Color32::from_rgb(148, 92, 22),
+        }
+    }
+    pub fn link(self) -> Color32 {
+        match self {
+            Self::DayzRed => Color32::from_rgb(0xE0, 0x60, 0x5E),
+            Self::TacticalOlive => Color32::from_rgb(0xA4, 0xC6, 0x6C),
+            Self::FrostlineCyan => Color32::from_rgb(0x5B, 0xC4, 0xE2),
+            Self::AmberNight => Color32::from_rgb(0xEE, 0xB4, 0x54),
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct Preferences {
     #[serde(default)]
@@ -38,6 +93,10 @@ struct Preferences {
     perf_hud: bool,
     #[serde(default)]
     refresh_speed: NetworkSpeed,
+    #[serde(default)]
+    compact_servers: bool,
+    #[serde(default)]
+    accent_theme: AccentTheme,
     default_page: usize,
     after_start: usize,
     watched: Vec<String>,
@@ -65,6 +124,8 @@ pub struct Views {
     pub auto_subscribe: bool,
     pub perf_hud: bool,
     pub refresh_speed: NetworkSpeed,
+    pub compact_servers: bool,
+    pub accent_theme: AccentTheme,
     pub protocol_status: Option<crate::protocol::RegistrationStatus>,
     pub protocol_error: Option<String>,
     pub options_menu: bool,
@@ -125,6 +186,8 @@ impl Views {
             view.auto_subscribe = p.auto_subscribe;
             view.perf_hud = p.perf_hud;
             view.refresh_speed = p.refresh_speed;
+            view.compact_servers = p.compact_servers;
+            view.accent_theme = p.accent_theme;
             view.steam_links = p.steam_links;
             view.classic = p.classic;
             view.tray = p.tray;
@@ -142,6 +205,8 @@ impl Views {
             auto_subscribe: self.auto_subscribe,
             perf_hud: self.perf_hud,
             refresh_speed: self.refresh_speed,
+            compact_servers: self.compact_servers,
+            accent_theme: self.accent_theme,
             steam_links: self.steam_links,
             classic: self.classic,
             tray: self.tray,
@@ -411,6 +476,382 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
             app.diagnosis = None;
         }
     }
+    if app.config_modal_open {
+        dayz_config_modal(ui, app, w, h);
+    }
+}
+
+fn dayz_config_modal(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
+    let mut close = false;
+    let mut reload = false;
+    let mut open_docs = false;
+    let mut apply_now = false;
+    let mut save_snap = false;
+    let mut restore_id: Option<String> = None;
+    let mut delete_id: Option<String> = None;
+
+    egui::Area::new(egui::Id::new("dayz-config-modal"))
+        .fixed_pos(pos2(0., 0.))
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let (screen, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            shade(ui, screen, 185);
+            let box_w = 760.0_f32.min((w - 40.).max(520.));
+            let box_h = 540.0_f32.min((h - 48.).max(380.));
+            let r = Rect::from_center_size(screen.center(), vec2(box_w, box_h));
+            let x = r.left();
+            let y = r.top();
+            ui.painter().rect_filled(r, 0., Color32::from_gray(17));
+            border(ui, r, accent());
+            ui.painter()
+                .rect_filled(rect(x, y, box_w, 40.), 0., Color32::from_gray(26));
+            ui.painter().rect_filled(rect(x, y, 4., 40.), 0., accent());
+            text(ui, x + 16., y + 20., "DayZ Config, Keybinds & FPS Tweaker", 16., WHITE);
+            if hit(ui, rect(r.right() - 38., y, 38., 40.), "cfg-close").clicked() {
+                close = true;
+            }
+            for dir in [-1., 1.] {
+                let c = pos2(r.right() - 19., y + 20.);
+                ui.painter().line_segment(
+                    [c + vec2(-5., -5. * dir), c + vec2(5., 5. * dir)],
+                    Stroke::new(2.0_f32, WHITE),
+                );
+            }
+
+            let tab_y = y + 48.;
+            if button(ui, rect(x + 16., tab_y, 178., 30.), "Visual FPS Tweaker", app.config_modal_tab == 0) {
+                app.config_modal_tab = 0;
+            }
+            if button(ui, rect(x + 202., tab_y, 214., 30.), "Config & Keybind Snapshots", app.config_modal_tab == 1) {
+                app.config_modal_tab = 1;
+            }
+            if button(ui, rect(r.right() - 194., tab_y, 82., 30.), "Reload", false) {
+                reload = true;
+            }
+            if button(ui, rect(r.right() - 104., tab_y, 88., 30.), "Open Folder", false) {
+                open_docs = true;
+            }
+
+            if app.running {
+                let warn_r = rect(x + 16., tab_y + 38., box_w - 32., 26.);
+                ui.painter()
+                    .rect_filled(warn_r, 0., Color32::from_rgb(0x4A, 0x2A, 0x0A));
+                border(ui, warn_r, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+                text(
+                    ui,
+                    warn_r.left() + 10.,
+                    warn_r.center().y,
+                    "Close DayZ before applying or restoring config changes.",
+                    12.5,
+                    Color32::from_rgb(0xFF, 0xD6, 0x85),
+                );
+            } else if let Some((msg, is_err)) = &app.config_notice {
+                let nr = rect(x + 16., tab_y + 38., box_w - 32., 26.);
+                ui.painter().rect_filled(
+                    nr,
+                    0.,
+                    if *is_err {
+                        Color32::from_rgb(0x42, 0x10, 0x10)
+                    } else {
+                        Color32::from_rgb(0x11, 0x3A, 0x29)
+                    },
+                );
+                border(
+                    ui,
+                    nr,
+                    if *is_err {
+                        RED_HOVER
+                    } else {
+                        Color32::from_rgb(0x00, 0xD0, 0x84)
+                    },
+                );
+                text(
+                    ui,
+                    nr.left() + 10.,
+                    nr.center().y,
+                    msg,
+                    12.5,
+                    if *is_err {
+                        Color32::from_rgb(0xFF, 0x9E, 0x9E)
+                    } else {
+                        Color32::from_rgb(0x88, 0xFF, 0xCC)
+                    },
+                );
+            }
+
+            let body_top = tab_y + 74.;
+            let body_r = rect(x + 16., body_top, box_w - 32., r.bottom() - body_top - 58.);
+            ui.painter().rect_filled(body_r, 0., Color32::from_gray(12));
+            border(ui, body_r, LINE);
+
+            if app.config_modal_tab == 0 {
+                let mut child = ui.child_ui_with_id_source(
+                    body_r.shrink(12.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    "cfg-visual-body",
+                );
+                egui::ScrollArea::vertical()
+                    .id_source("cfg-visual-scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut child, |ui| {
+                        let source_info = match &app.config_loaded_info {
+                            Some(info) => format!(
+                                "Editing: {} · DayZ.cfg: {}",
+                                info.profile_file.as_deref().unwrap_or("not found"),
+                                if info.has_dayz_cfg { "found" } else { "missing" }
+                            ),
+                            None => "No DayZ.cfg or profile loaded (showing defaults)".to_owned(),
+                        };
+                        ui.label(egui::RichText::new(source_info).color(MUTED).size(12.5));
+                        ui.add_space(6.);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Presets:").color(WHITE).size(13.));
+                            if ui.button("Competitive FPS").clicked() {
+                                app.config_visual
+                                    .apply_preset(crate::dayz_config::VisualPreset::CompetitiveFps);
+                            }
+                            if ui.button("Balanced").clicked() {
+                                app.config_visual
+                                    .apply_preset(crate::dayz_config::VisualPreset::Balanced);
+                            }
+                            if ui.button("High Quality").clicked() {
+                                app.config_visual
+                                    .apply_preset(crate::dayz_config::VisualPreset::HighQuality);
+                            }
+                        });
+                        ui.add_space(8.);
+                        let c = &mut app.config_visual;
+                        egui::Grid::new("cfg-visual-grid")
+                            .num_columns(2)
+                            .spacing([20., 8.])
+                            .show(ui, |ui| {
+                                ui.label("View distance (viewDistance):");
+                                ui.add(egui::Slider::new(&mut c.view_distance, 800..=4000).suffix(" m"));
+                                ui.end_row();
+
+                                ui.label("Object view distance (preferredObjectViewDistance):");
+                                ui.add(egui::Slider::new(&mut c.object_view_distance, 600..=3000).suffix(" m"));
+                                ui.end_row();
+
+                                ui.label("Scene complexity (sceneComplexity):");
+                                ui.add(egui::Slider::new(&mut c.scene_complexity, 150_000..=1_500_000));
+                                ui.end_row();
+
+                                ui.label("Shadow draw distance (shadowZDistance):");
+                                ui.add(egui::Slider::new(&mut c.shadow_z_distance, 50..=250).suffix(" m"));
+                                ui.end_row();
+
+                                let hfov = crate::dayz_config::horiz_fov_16_9(c.fov_deg);
+                                ui.label(format!("Vertical FOV (~{hfov:.0}° H on 16:9):"));
+                                ui.add(egui::Slider::new(&mut c.fov_deg, 45.0..=85.0).suffix("°"));
+                                ui.end_row();
+
+                                ui.label("Head bob (headBob):");
+                                ui.add(egui::Slider::new(&mut c.head_bob, 0.0..=1.0).fixed_decimals(2));
+                                ui.end_row();
+
+                                ui.label("Mouse smoothing (mouseSmoothing):");
+                                ui.add(egui::Slider::new(&mut c.mouse_smoothing, 0..=100));
+                                ui.end_row();
+
+                                ui.label("VSync (DayZ.cfg):");
+                                ui.checkbox(&mut c.vsync, "Enable VSync");
+                                ui.end_row();
+
+                                ui.label("PostFX quality (0=Off, 3=High):");
+                                ui.add(egui::Slider::new(&mut c.post_fx, 0..=3));
+                                ui.end_row();
+
+                                ui.label("FXAA anti-aliasing (0=Off, 4=Max):");
+                                ui.add(egui::Slider::new(&mut c.fxaa, 0..=4));
+                                ui.end_row();
+                            });
+                        ui.add_space(6.);
+                        ui.label(
+                            egui::RichText::new(
+                                "Applying automatically backs up your original and previous files first. Untouched lines, resolution, and player name stay intact.",
+                            )
+                            .color(MUTED)
+                            .size(11.5),
+                        );
+                    });
+            } else {
+                let mut child = ui.child_ui_with_id_source(
+                    body_r.shrink(12.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    "cfg-snap-body",
+                );
+                child.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.config_snapshot_name)
+                            .hint_text("Snapshot name (e.g. Pre-1.31 Keybinds)")
+                            .desired_width(340.),
+                    );
+                    if ui.button("Save Snapshot").clicked() {
+                        save_snap = true;
+                    }
+                });
+                child.add_space(8.);
+                child.label(
+                    egui::RichText::new(
+                        "Saves DayZ.cfg, *_settings.DayZProfile, and *.dayz_preset_*.xml keybinds. Excludes logs and character saves.",
+                    )
+                    .color(MUTED)
+                    .size(11.5),
+                );
+                child.add_space(8.);
+                egui::ScrollArea::vertical()
+                    .id_source("cfg-snap-scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut child, |ui| {
+                        if app.config_snapshots.is_empty() {
+                            ui.label(egui::RichText::new("No snapshots saved yet.").color(MUTED));
+                        }
+                        for snap in app.config_snapshots.clone() {
+                            ui.horizontal(|ui| {
+                                let badge = if snap.auto_backup { "[Auto] " } else { "" };
+                                ui.label(
+                                    egui::RichText::new(format!("{badge}{}", snap.name))
+                                        .color(WHITE)
+                                        .size(13.),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("({} files)", snap.files.len()))
+                                        .color(MUTED)
+                                        .size(11.5),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !snap.auto_backup && ui.button("Delete").clicked() {
+                                        delete_id = Some(snap.id.clone());
+                                    }
+                                    let confirming = app.config_restore_confirm.as_deref() == Some(snap.id.as_str());
+                                    let label = if confirming { "Confirm Restore" } else { "Restore" };
+                                    if ui
+                                        .add_enabled(!app.running, egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        if confirming {
+                                            restore_id = Some(snap.id.clone());
+                                        } else {
+                                            app.config_restore_confirm = Some(snap.id.clone());
+                                        }
+                                    }
+                                });
+                            });
+                            ui.separator();
+                        }
+                    });
+            }
+
+            let by = r.bottom() - 46.;
+            if app.config_modal_tab == 0 {
+                let can_apply = !app.running && app.config_loaded_info.is_some();
+                if can_apply {
+                    if button(ui, rect(x + 16., by, 232., 34.), "Save & Apply (Auto-Backs Up)", true) {
+                        apply_now = true;
+                    }
+                } else {
+                    let dr = rect(x + 16., by, 232., 34.);
+                    ui.painter().rect_filled(dr, 0., Color32::from_gray(30));
+                    border(ui, dr, LINE);
+                    ui.painter().display_text(
+                        dr.center(),
+                        Align2::CENTER_CENTER,
+                        "Save & Apply (Auto-Backs Up)",
+                        FontId::proportional(13.),
+                        MUTED,
+                    );
+                }
+            }
+            if button(ui, rect(r.right() - 104., by, 88., 34.), "Close", false)
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                close = true;
+            }
+        });
+
+    if open_docs {
+        if let Some(docs) = crate::dayz_config::dayz_docs_dir() {
+            let _ = std::process::Command::new("explorer.exe").arg(docs).spawn();
+        }
+    }
+    if reload {
+        app.config_notice = None;
+        app.config_restore_confirm = None;
+        app.reload_config_modal();
+    }
+    if apply_now && !app.running {
+        if let (Some(docs), Some(snaps)) = (
+            crate::dayz_config::dayz_docs_dir(),
+            crate::dayz_config::snapshots_root(),
+        ) {
+            match crate::dayz_config::apply_visual_config(&docs, &snaps, &app.config_visual) {
+                Ok(files) => {
+                    app.config_snapshots = crate::dayz_config::list_snapshots(&snaps);
+                    app.config_notice = Some((
+                        format!("Saved {} (auto-backup created).", files.join(", ")),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    app.config_notice = Some((e.to_string(), true));
+                }
+            }
+        }
+    }
+    if save_snap {
+        if let (Some(docs), Some(snaps)) = (
+            crate::dayz_config::dayz_docs_dir(),
+            crate::dayz_config::snapshots_root(),
+        ) {
+            match crate::dayz_config::save_snapshot(&docs, &snaps, &app.config_snapshot_name, false)
+            {
+                Ok(info) => {
+                    app.config_snapshot_name.clear();
+                    app.config_snapshots = crate::dayz_config::list_snapshots(&snaps);
+                    app.config_notice = Some((
+                        format!("Saved snapshot \"{}\" ({} files).", info.name, info.files.len()),
+                        false,
+                    ));
+                }
+                Err(e) => app.config_notice = Some((e.to_string(), true)),
+            }
+        }
+    }
+    if let Some(id) = restore_id {
+        app.config_restore_confirm = None;
+        if let (Some(docs), Some(snaps)) = (
+            crate::dayz_config::dayz_docs_dir(),
+            crate::dayz_config::snapshots_root(),
+        ) {
+            match crate::dayz_config::restore_snapshot(&docs, &snaps, &id) {
+                Ok(n) => {
+                    app.reload_config_modal();
+                    app.config_notice = Some((
+                        format!("Restored {n} config files (previous state auto-backed up)."),
+                        false,
+                    ));
+                }
+                Err(e) => app.config_notice = Some((e.to_string(), true)),
+            }
+        }
+    }
+    if let Some(id) = delete_id {
+        if let Some(snaps) = crate::dayz_config::snapshots_root() {
+            match crate::dayz_config::delete_snapshot(&snaps, &id) {
+                Ok(()) => {
+                    app.config_snapshots = crate::dayz_config::list_snapshots(&snaps);
+                    app.config_notice = Some(("Deleted snapshot.".into(), false));
+                }
+                Err(e) => app.config_notice = Some((e.to_string(), true)),
+            }
+        }
+    }
+    if close {
+        app.config_modal_open = false;
+        app.config_restore_confirm = None;
+    }
 }
 pub fn battleye(ui: &mut egui::Ui, app: &mut LauncherApp) {
     text(ui,256.,142.,"BattlEye is an anti-cheat software preventing the use of cheats when playing the multiplayer game.",14.,TEXT);
@@ -444,7 +885,7 @@ pub fn battleye(ui: &mut egui::Ui, app: &mut LauncherApp) {
         "Contact BattlEye Support",
         "https://www.battleye.com/support/",
     );
-    text(ui, 256., 308., "BattlEye Log Messages", 16., RED_HOVER);
+    text(ui, 256., 308., "BattlEye Log Messages", 16., accent_hover());
     let right = ui.max_rect().right();
     if button(
         ui,
@@ -557,7 +998,7 @@ pub fn dlc(ui: &mut egui::Ui, app: &LauncherApp) {
                 );
             }
             ui.painter()
-                .rect_filled(rect(r.left(), r.bottom() - 5., r.width(), 2.), 0., RED);
+                .rect_filled(rect(r.left(), r.bottom() - 5., r.width(), 2.), 0., accent());
         }
     });
 }
@@ -594,7 +1035,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let v = &mut app.views;
     let w = ui.max_rect().right();
     if v.mods_options {
-        text(ui, 256., 144., "Mods Storage", 16., RED_HOVER);
+        text(ui, 256., 144., "Mods Storage", 16., accent_hover());
         text(
             ui,
             256.,
@@ -639,7 +1080,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
             }
         }
-        text(ui, 256., 326., "Watched Folders", 16., RED_HOVER);
+        text(ui, 256., 326., "Watched Folders", 16., accent_hover());
         text(
             ui,
             256.,
@@ -693,14 +1134,17 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
         if v.protocol_status.is_none() {
             v.protocol_status = Some(crate::protocol::status());
         }
-        egui::ScrollArea::vertical()
+        let area = egui::ScrollArea::vertical()
             .id_source("launcher-options")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        #[cfg(debug_assertions)]
+        let area = super::screenshots::scroll(area, app.captures.as_ref());
+        let mut open_cfg = false;
+        area.show(ui, |ui| {
                 let (canvas, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 820.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1020.), Sense::hover());
                 let oy = canvas.top() - 120.;
-                text(ui, 256., 144. + oy, "Configuration", 16., RED_HOVER);
+                text(ui, 256., 144. + oy, "Configuration", 16., accent_hover());
                 for (y, s) in [
                     (198., "Language:"),
                     (278., "Action after game start:"),
@@ -729,8 +1173,8 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &["News", "Parameters", "Mods", "BattlEye", "DLC", "Servers"],
                     &mut v.default_page,
                 );
-                text(ui, 256., 412. + oy, "Compatibility", 16., RED_HOVER);
-                text(ui, 256., 548. + oy, "One-click join", 16., RED_HOVER);
+                text(ui, 256., 412. + oy, "Compatibility", 16., accent_hover());
+                text(ui, 256., 548. + oy, "One-click join", 16., accent_hover());
                 check(
                     ui,
                     258.,
@@ -747,7 +1191,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     14.,
                     MUTED,
                 );
-                text(ui, 256., 636. + oy, "Performance & Network", 16., RED_HOVER);
+                text(ui, 256., 636. + oy, "Performance & Network", 16., accent_hover());
                 text(ui, 256., 668. + oy, "Server refresh speed:", 14., WHITE);
                 let mut speed_idx = v.refresh_speed.index();
                 combo(
@@ -770,7 +1214,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut v.perf_hud,
                     "perf-hud",
                 );
-                text(ui, 256., 708. + oy, "Desktop Integration", 16., RED_HOVER);
+                text(ui, 256., 708. + oy, "Desktop Integration", 16., accent_hover());
                 let reg_current = matches!(
                     v.protocol_status,
                     Some(crate::protocol::RegistrationStatus::RegisteredCurrent)
@@ -820,7 +1264,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     13.5,
                     MUTED,
                 );
-                text(ui, 256., 808. + oy, "Updates & Support", 16., RED_HOVER);
+                text(ui, 256., 808. + oy, "Updates & Support", 16., accent_hover());
                 let check_label = if app.update_checking {
                     "Checking…"
                 } else {
@@ -923,6 +1367,52 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     13.5,
                     MUTED,
                 );
+                text(ui, 256., 948. + oy, "Appearance & Layout", 16., accent_hover());
+                text(ui, 256., 982. + oy, "Accent theme:", 14., WHITE);
+                let mut accent_idx = v.accent_theme.index();
+                combo(
+                    ui,
+                    rect(413., 968. + oy, 220., 28.),
+                    "accent-theme",
+                    &[
+                        "DayZ Red (Classic)",
+                        "Tactical Olive",
+                        "Frostline Cyan",
+                        "Amber Night",
+                    ],
+                    &mut accent_idx,
+                );
+                let next_theme = AccentTheme::from_index(accent_idx);
+                if next_theme != v.accent_theme {
+                    v.accent_theme = next_theme;
+                    super::set_accent(ui.ctx(), next_theme);
+                }
+                check(
+                    ui,
+                    258.,
+                    1014. + oy,
+                    "Compact Pro server table (30px rows, shows ~40% more servers)",
+                    &mut v.compact_servers,
+                    "compact-servers",
+                );
+                text(ui, 256., 1050. + oy, "DayZ Game Config", 16., accent_hover());
+                let open_cfg_clicked = button(
+                    ui,
+                    rect(258., 1072. + oy, 250., 28.),
+                    "Open DayZ Config & FPS Tweaker…",
+                    false,
+                );
+                text(
+                    ui,
+                    522.,
+                    1086. + oy,
+                    "Backup keybinds/HUD & tune FPS safely",
+                    13.5,
+                    MUTED,
+                );
+                if open_cfg_clicked {
+                    open_cfg = true;
+                }
                 for (idx, (y, label)) in [
                     (239., "Minimize Launcher to tray"),
                     (357., "Use Steam client instead of the web browser"),
@@ -944,6 +1434,9 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     }
                 }
             });
+        if open_cfg {
+            app.open_config_modal();
+        }
     }
     if app.views.preferences() != before && !app.safe_mode && !app.offline() {
         app.views.save();
@@ -1072,6 +1565,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let mut save_active = false;
     let mut delete_active = false;
     let mut apply_tweak: Option<crate::profiles::QuickTweak> = None;
+    let mut open_cfg = false;
     if show_profiles {
         let mut names: Vec<String> = vec!["(Default)".into()];
         for prof in &app.profiles.profiles {
@@ -1155,6 +1649,11 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 app.tweaks_menu = false;
             }
         }
+        if (!p.all || bar.right() - 253. >= 992.)
+            && button(ui, rect(856., 126., 128., 28.), "Game Config…", false)
+        {
+            open_cfg = true;
+        }
     }
     if p.all {
         search(
@@ -1200,7 +1699,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         Sense::hover(),
                     );
                     shade(ui, r, 85);
-                    text(ui, 256., r.center().y - 2., title, 16., RED);
+                    text(ui, 256., r.center().y - 2., title, 16., accent());
                 }
             }
             if p.all && !label.to_lowercase().contains(&q) && !key.to_lowercase().contains(&q) {
@@ -1515,6 +2014,9 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
             });
         app.profile_new_open = open && !saved;
     }
+    if open_cfg {
+        app.open_config_modal();
+    }
 }
 pub(super) fn steam_link(ui: &egui::Ui, app: &LauncherApp, url: &str) {
     let url = if app.views.steam_links {
@@ -1570,5 +2072,14 @@ mod tests {
             p.arguments(),
             ["-cpuCount=8", "-noSplash", "-skipIntro", "-noborder", "-malloc=system"]
         );
+    }
+    #[test]
+    fn accent_theme_default_matches_vanilla_red() {
+        assert_eq!(AccentTheme::default(), AccentTheme::DayzRed);
+        assert_eq!(AccentTheme::DayzRed.primary(), RED);
+        assert_eq!(AccentTheme::DayzRed.hover(), RED_HOVER);
+        for i in 0..4 {
+            assert_eq!(AccentTheme::from_index(i).index(), i);
+        }
     }
 }

@@ -7,7 +7,7 @@ use eframe::egui;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
 use std::path::{Path, PathBuf};
 
-use crate::gui::{LauncherApp, MUTED, RED, RED_HOVER, ROW_HOVER, TEXT};
+use crate::gui::{accent, accent_hover, LauncherApp, MUTED, RED, RED_HOVER, ROW_HOVER, TEXT};
 use crate::presets::{self, AddonId, PresetInfo};
 
 #[derive(Clone)]
@@ -381,7 +381,7 @@ pub(super) fn preset_menu(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32) {
             Align2::CENTER_CENTER,
             "*",
             FontId::proportional(23.),
-            RED_HOVER,
+            accent_hover(),
         );
     }
     if resp.on_hover_text(name).clicked() {
@@ -542,17 +542,46 @@ fn copy_pack_code(ui: &egui::Ui, app: &mut LauncherApp) {
         }
     }
 }
+pub(super) fn import_mods_from_path(app: &mut LauncherApp, path: &Path) {
+    match presets::import_ids(path) {
+        Ok(ids) => {
+            let missing = select_ids(&mut app.mod_list, &ids);
+            app.active_preset = None;
+            app.views.import_open = false;
+            app.preset_open = false;
+            if !missing.is_empty() {
+                app.push_log(format!(
+                    "{} unresolved items kept for preflight.",
+                    missing.len()
+                ));
+            }
+            app.push_log(format!(
+                "Imported {} mods from {}.",
+                ids.len(),
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("mod list")
+            ));
+            app.recompute_mod_graph();
+            app.save_session();
+        }
+        Err(e) => app.fail(format!("Import failed: {e}")),
+    }
+}
 fn import_dialog(ui: &egui::Ui, app: &mut LauncherApp) {
     let mut open = app.views.import_open;
     egui::Window::new("Import preset")
         .open(&mut open)
         .show(ui.ctx(), |ui| {
-            ui.label("DayZ preset or text file of Workshop IDs");
+            ui.label("DayZ preset (.preset2, .html) or text file of Workshop IDs");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut app.views.import_path);
                 if ui.button("Browse…").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("DayZ mod list", &["preset2", "defaultpreset2", "txt"])
+                        .add_filter(
+                            "DayZ mod list",
+                            &["preset2", "defaultpreset2", "html", "htm", "txt"],
+                        )
                         .pick_file()
                     {
                         app.views.import_path = p.display().to_string();
@@ -560,23 +589,8 @@ fn import_dialog(ui: &egui::Ui, app: &mut LauncherApp) {
                 }
             });
             if ui.button("Load selection").clicked() {
-                match presets::import_ids(Path::new(app.views.import_path.trim())) {
-                    Ok(ids) => {
-                        let missing = select_ids(&mut app.mod_list, &ids);
-                        app.active_preset = None;
-                        app.views.import_open = false;
-                        app.preset_open = false;
-                        if !missing.is_empty() {
-                            app.push_log(format!(
-                                "{} unresolved items kept for preflight.",
-                                missing.len()
-                            ));
-                        }
-                        app.recompute_mod_graph();
-                        app.save_session();
-                    }
-                    Err(e) => app.fail(format!("Import failed: {e}")),
-                }
+                let path = PathBuf::from(app.views.import_path.trim());
+                import_mods_from_path(app, &path);
             }
             ui.separator();
             ui.label("Or paste a shareable Pack Code (DZPACK1:…)");
@@ -1040,7 +1054,7 @@ fn row(
         Stroke::new(1_f32, Color32::from_gray(178)),
     );
     if m.enabled {
-        p.rect_filled(check.shrink(4.), 0., RED);
+        p.rect_filled(check.shrink(4.), 0., accent());
     }
     let title = p.with_clip_rect(r.shrink2(vec2(62., 0.))).display_text(
         pos2(left + 80., c - 0.5),
@@ -1086,7 +1100,7 @@ fn row(
                 p.rect_filled(
                     rect(bar.left(), bar.top(), bar.width() * frac, bar.height()),
                     0.,
-                    RED,
+                    accent(),
                 );
             }
             border(ui, bar, LINE);
@@ -1401,7 +1415,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     3.,
                 ),
                 0.,
-                RED_HOVER,
+                accent_hover(),
             );
         }
         let msg = app
@@ -1452,7 +1466,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     Align2::LEFT_CENTER,
                     title,
                     FontId::proportional(16.),
-                    RED_HOVER,
+                    accent_hover(),
                 );
                 if !items.is_empty() {
                     let badge = rect(
@@ -1465,7 +1479,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         },
                         20.,
                     );
-                    ui.painter().rect_filled(badge, 3., RED);
+                    ui.painter().rect_filled(badge, 3., accent());
                     ui.painter().display_text(
                         badge.center(),
                         Align2::CENTER_CENTER,
@@ -1559,7 +1573,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                                 ui.painter().hline(
                                     line.x_range(),
                                     y,
-                                    Stroke::new(2_f32, RED_HOVER),
+                                    Stroke::new(2_f32, accent_hover()),
                                 );
                                 if ui.input(|i| i.pointer.any_released()) {
                                     move_to = Some((from, idx));

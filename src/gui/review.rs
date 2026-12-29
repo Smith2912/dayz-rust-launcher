@@ -456,18 +456,9 @@ fn complete_list(
     })
 }
 impl LauncherApp {
-    pub(super) fn import_server_list(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Complete Workshop list",
-                &["txt", "preset2", "defaultpreset2"],
-            )
-            .pick_file()
-        else {
-            return;
-        };
+    pub(super) fn import_server_list_from_path(&mut self, path: &std::path::Path) {
         let previous = self.review.result.as_ref().and_then(|x| x.as_ref().ok());
-        match presets::import_ids(&path).and_then(|ids| complete_list(ids, previous)) {
+        match presets::import_ids(path).and_then(|ids| complete_list(ids, previous)) {
             Ok(req) => {
                 self.review.pending_subscriptions = self.subscription_ids(&req);
                 self.review.automatic = false;
@@ -481,6 +472,18 @@ impl LauncherApp {
                 self.fail(format!("Server list import failed: {e}"));
             }
         }
+    }
+    pub(super) fn import_server_list(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Complete Workshop list",
+                &["html", "htm", "txt", "preset2", "defaultpreset2"],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        self.import_server_list_from_path(&path);
     }
     pub(super) fn query_requirements(&mut self, row: &ServerRow) {
         if self.offline() {

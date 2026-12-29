@@ -251,6 +251,24 @@ Built on top of `v0.7.0` with zero new crate dependencies and zero `cargo clippy
 
 `installed_theme` passed in `0.02 s`.
 
+### v0.9.0 DayZ Config & Keybind Manager, Visual Tweaker & Power-User UI
+
+Built on top of `v0.8.0` with zero new crate dependencies and zero `cargo clippy --all-targets -- -D warnings` lints (**127 passed, 0 failed, 18 ignored**).
+
+- **Config & keybind snapshot manager (`src/dayz_config.rs`):** Resolves `Documents\DayZ` via `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders` (`Personal`, expanding `%USERPROFILE%`), falling back to `Shell Folders` and `%USERPROFILE%\Documents\DayZ`. Filters strictly to top-level `DayZ.cfg`, non-`chars` `*.DayZProfile`, `*.core.xml`, `*.dayz_preset_*.xml`, and `*.preset_*.xml`. Stores snapshots atomically under `%LOCALAPPDATA%\dayz-launcher-rs\config-snapshots-v1\<id>\` with `meta.json`, maintaining `auto-backup-original` and `auto-backup-latest`. `restore_snapshot()` loads payloads into memory before running `ensure_safety_backup()` so restoring `auto-backup-latest` never clobbers itself.
+- **Lossless visual FPS tweaker (`src/dayz_config.rs`, `src/gui/pages.rs`):** Updates `viewDistance`, `preferredObjectViewDistance`, `sceneComplexity`, `shadowZDistance`, `fov` (radians on disk, live 16:9 horizontal readout in UI), `headBob`, `mouseSmoothing` in `*_settings.DayZProfile` and `VSync`, `PostFX`, `FXAA` in `DayZ.cfg` while preserving CRLF/LF line endings, comments, and every untouched key verbatim. Disables Apply/Restore while DayZ is running.
+- **Official `.html` preset import & drag-and-drop (`src/presets.rs`, `src/gui/mods_page.rs`, `src/gui/review.rs`, `src/gui.rs`):** `parse_html_preset()` strips BOM and extracts unique Steam Workshop IDs in exact document order from `<tr data-type="ModContainer">` rows (falling back to any `steamcommunity.com/sharedfiles/filedetails/?id=` link when no container rows exist). `import_ids()` handles `.html`/`.htm` (plus HTML sniffing on unknown extensions). Window-level egui `hovered_files`/`dropped_files` routes dropped lists straight into Server Join Review when open, otherwise into **Mods**.
+- **Compact Pro server table & accent themes (`src/gui.rs`, `src/gui/pages.rs`, `src/gui/servers_page.rs`):** Adds `compact_servers: bool` (30px row density vs default 42px) and `accent_theme: AccentTheme` (`DayzRed` default matching literal `RED`/`RED_HOVER`, `TacticalOlive`, `FrostlineCyan`, `AmberNight`) to `Preferences` in `ui.json` via `#[serde(default)]`. Uses an atomic `ACTIVE_ACCENT` slot and keeps semantic error/danger/ping/leftover warnings on literal `RED`/`RED_HOVER`.
+
+#### Local browser benchmark (`v0.9.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 290 | `4.345 ms` | `7.72 µs` (86 hits) | `2.138 µs` (16 hits) | `7 ns` | `105 ns` |
+| Community | 9,513 | `16.107 ms` | `266.7 µs` (3,338 hits) | `158.3 µs` (2,273 hits) | `7 ns` | `797 ns` |
+
+`installed_theme` passed in `0.04 s`.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

@@ -28,8 +28,8 @@ pub fn hit(ui: &egui::Ui, r: Rect, key: impl std::hash::Hash) -> egui::Response 
 pub fn button(ui: &egui::Ui, r: Rect, label: &str, red: bool) -> bool {
     let resp = hit(ui, r, (label, r.left() as i32, r.top() as i32));
     let fill = match (red, resp.hovered()) {
-        (true, true) => RED_HOVER,
-        (true, false) => RED,
+        (true, true) => accent_hover(),
+        (true, false) => accent(),
         (false, true) => LINE,
         _ => BLACK,
     };
@@ -75,7 +75,7 @@ pub fn input(
             Color32::from_gray(132),
         );
     }
-    border(ui, r, if res.has_focus() { RED } else { LINE });
+    border(ui, r, if res.has_focus() { accent() } else { LINE });
     res
 }
 pub fn search(ui: &mut egui::Ui, r: Rect, value: &mut String, hint: &str) {
@@ -156,11 +156,11 @@ pub fn link(ui: &egui::Ui, x: f32, y: f32, label: &str, url: &str) {
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.),
-        RED_HOVER,
+        accent_hover(),
     );
     let resp = hit(ui, r, label);
     ui.painter()
-        .hline(r.x_range(), r.bottom(), Stroke::new(1_f32, RED));
+        .hline(r.x_range(), r.bottom(), Stroke::new(1_f32, accent()));
     if resp.clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }

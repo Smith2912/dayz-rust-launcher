@@ -224,6 +224,14 @@ pub struct LauncherApp {
     pub(super) compare_open: bool,
     pub(super) updates_modal_open: bool,
     pub(super) mod_timestamps: rustc_hash::FxHashMap<u64, u32>,
+    pub(super) config_modal_open: bool,
+    pub(super) config_modal_tab: usize,
+    pub(super) config_visual: crate::dayz_config::VisualConfig,
+    pub(super) config_loaded_info: Option<crate::dayz_config::LoadedVisualConfig>,
+    pub(super) config_snapshots: Vec<crate::dayz_config::SnapshotInfo>,
+    pub(super) config_snapshot_name: String,
+    pub(super) config_notice: Option<(String, bool)>,
+    pub(super) config_restore_confirm: Option<String>,
     pending_uri: Option<crate::protocol::ConnectUri>,
     session_be_events: Vec<(crate::executor::BattlEyeStatusCode, Option<String>)>,
     pub(super) diagnosis: Option<crate::diagnostics::Diagnosis>,
@@ -282,6 +290,29 @@ pub const RED_HOVER: egui::Color32 = egui::Color32::from_rgb(0xD8, 0x00, 0x00);
 pub const ROW_HOVER: egui::Color32 = egui::Color32::from_rgb(0x10, 0x14, 0x10);
 pub const RAIL_W: f32 = 236.0;
 pub const BANNER_H: f32 = 120.0;
+
+static ACTIVE_ACCENT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn current_accent() -> pages::AccentTheme {
+    pages::AccentTheme::from_index(ACTIVE_ACCENT.load(std::sync::atomic::Ordering::Relaxed) as usize)
+}
+
+pub(crate) fn set_accent(ctx: &egui::Context, theme: pages::AccentTheme) {
+    ACTIVE_ACCENT.store(theme.index() as u8, std::sync::atomic::Ordering::Relaxed);
+    apply_theme(ctx);
+}
+
+pub(crate) fn accent() -> egui::Color32 {
+    current_accent().primary()
+}
+
+pub(crate) fn accent_hover() -> egui::Color32 {
+    current_accent().hover()
+}
+
+pub(crate) fn accent_border() -> egui::Color32 {
+    current_accent().border()
+}
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
 
@@ -361,19 +392,20 @@ pub const STRIP_H: f32 = 46.0;
 pub const ROW_H: f32 = 42.0;
 
 pub fn apply_theme(ctx: &egui::Context) {
+    let theme = current_accent();
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = PANEL;
     v.faint_bg_color = PANEL2;
     v.extreme_bg_color = BG;
-    v.selection.bg_fill = RED.linear_multiply(0.5);
+    v.selection.bg_fill = theme.primary().linear_multiply(0.5);
     v.selection.stroke = egui::Stroke::NONE;
     v.widgets.noninteractive.bg_fill = PANEL;
     v.widgets.noninteractive.weak_bg_fill = PANEL;
     v.widgets.hovered.weak_bg_fill = ROW_HOVER;
-    v.widgets.active.weak_bg_fill = RED.linear_multiply(0.35);
+    v.widgets.active.weak_bg_fill = theme.primary().linear_multiply(0.35);
     v.widgets.inactive.weak_bg_fill = PANEL2;
-    v.hyperlink_color = egui::Color32::from_rgb(0xE0, 0x60, 0x5E);
+    v.hyperlink_color = theme.link();
     ctx.set_visuals(v);
 }
 
@@ -412,7 +444,7 @@ impl LauncherApp {
         mut views: pages::Views,
         instance_guard: Option<crate::instance::InstanceGuard>,
     ) -> Self {
-        apply_theme(&cc.egui_ctx);
+        set_accent(&cc.egui_ctx, views.accent_theme);
         // Keep the fixed rails and the server toolbar usable when resizing.
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(960., 520.)));
@@ -506,6 +538,14 @@ impl LauncherApp {
             compare_open: false,
             updates_modal_open: false,
             mod_timestamps: rustc_hash::FxHashMap::default(),
+            config_modal_open: false,
+            config_modal_tab: 0,
+            config_visual: crate::dayz_config::VisualConfig::default(),
+            config_loaded_info: None,
+            config_snapshots: Vec::new(),
+            config_snapshot_name: String::new(),
+            config_notice: None,
+            config_restore_confirm: None,
             pending_uri: (!offline).then(|| cmd.connect_uri.clone()).flatten(),
             session_be_events: Vec::new(),
             diagnosis: None,
@@ -703,6 +743,36 @@ impl LauncherApp {
         self.log.push(s.into());
         if self.log.len() > 500 {
             self.log.drain(..100);
+        }
+    }
+
+    pub(super) fn open_config_modal(&mut self) {
+        self.config_modal_open = true;
+        self.config_restore_confirm = None;
+        self.config_notice = None;
+        self.reload_config_modal();
+    }
+
+    pub(super) fn reload_config_modal(&mut self) {
+        if let Some(docs) = crate::dayz_config::dayz_docs_dir() {
+            match crate::dayz_config::load_visual_config(&docs) {
+                Ok(loaded) => {
+                    self.config_visual = loaded.config;
+                    self.config_loaded_info = Some(loaded);
+                }
+                Err(e) => {
+                    self.config_loaded_info = None;
+                    self.config_notice = Some((e.to_string(), true));
+                }
+            }
+        } else {
+            self.config_loaded_info = None;
+            self.config_notice = Some(("Could not locate Documents\\DayZ.".into(), true));
+        }
+        if let Some(snaps) = crate::dayz_config::snapshots_root() {
+            self.config_snapshots = crate::dayz_config::list_snapshots(&snaps);
+        } else {
+            self.config_snapshots.clear();
         }
     }
 
@@ -1088,6 +1158,46 @@ impl eframe::App for LauncherApp {
                     }
                 }
                 pages::overlays(ui, self, w, h);
+                if self.preparing.is_none() {
+                    let hovered_drop = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                    if hovered_drop {
+                        let msg = if self.browser.mods && self.page == Page::Servers {
+                            "Drop .html, .preset2, or .txt mod list to import into Server Join Review"
+                        } else {
+                            "Drop .html, .preset2, or .txt mod list to import into Mods"
+                        };
+                        egui::Area::new(egui::Id::new("drag-drop-overlay"))
+                            .fixed_pos(pos2(0., 0.))
+                            .movable(false)
+                            .order(egui::Order::Foreground)
+                            .show(ctx, |ui| {
+                                let (area, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                                widgets::shade(ui, area, 190);
+                                let card = Rect::from_center_size(
+                                    area.center(),
+                                    vec2(560_f32.min(w - 48.), 120.),
+                                );
+                                ui.painter().rect_filled(card, 0., Color32::from_gray(18));
+                                widgets::border(ui, card, accent());
+                                ui.painter().display_text(
+                                    card.center(),
+                                    Align2::CENTER_CENTER,
+                                    msg,
+                                    FontId::proportional(15.5),
+                                    Color32::WHITE,
+                                );
+                            });
+                    }
+                    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+                    if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
+                        if self.browser.mods && self.page == Page::Servers {
+                            self.import_server_list_from_path(&path);
+                        } else {
+                            mods_page::import_mods_from_path(self, &path);
+                            self.page = Page::Mods;
+                        }
+                    }
+                }
                 if self.views.perf_hud {
                     self.draw_perf_hud(ui, w, h);
                 }
@@ -1121,7 +1231,7 @@ impl LauncherApp {
         let box_r = rect(RAIL_W + 10., h - STRIP_H - 152., 256., 86.);
         let p = ui.painter();
         p.rect_filled(box_r, 0., Color32::from_black_alpha(225));
-        p.rect_stroke(box_r, 0., Stroke::new(1_f32, RED));
+        p.rect_stroke(box_r, 0., Stroke::new(1_f32, accent()));
         let lines = [
             format!("UI  {frame_ms:.2} ms  ({fps:.0} fps)  RAM {ram_mb:.1} MB"),
             format!("UDP tx:{sent} rx:{recv} inflight:{inflight}"),
@@ -1438,7 +1548,7 @@ impl LauncherApp {
             }
             if page == self.page {
                 ui.painter()
-                    .rect_filled(rect(0., r.top(), 10., 43.), 0., RED);
+                    .rect_filled(rect(0., r.top(), 10., 43.), 0., accent());
             }
             ui.painter().display_text(
                 pos2(
@@ -1453,7 +1563,7 @@ impl LauncherApp {
                 page.label(),
                 FontId::proportional(21.),
                 if self.page == page {
-                    RED_HOVER
+                    accent_hover()
                 } else {
                     Color32::WHITE
                 },
@@ -1465,12 +1575,12 @@ impl LauncherApp {
         let more = ui.interact(menu, ui.id().with("play_menu"), Sense::click());
         for (r, hovered) in [(play, response.hovered()), (menu, more.hovered())] {
             ui.painter()
-                .rect_filled(r, 0., if hovered { RED_HOVER } else { RED });
+                .rect_filled(r, 0., if hovered { accent_hover() } else { accent() });
         }
         ui.painter().rect_stroke(
             play.shrink(0.5),
             0.,
-            Stroke::new(1_f32, Color32::from_rgb(130, 35, 35)),
+            Stroke::new(1_f32, accent_border()),
         );
         ui.painter().display_text(
             play.center() - vec2(0., 1.),

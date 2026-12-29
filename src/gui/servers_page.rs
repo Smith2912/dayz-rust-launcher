@@ -177,22 +177,26 @@ fn row(
     probe_request: &mut Option<ServerRow>,
     in_compare: bool,
     compare_toggle: &mut Option<ServerRow>,
+    row_h: f32,
     buf: &mut String,
 ) -> (bool, bool) {
     use std::fmt::Write;
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let compact = row_h < 36.;
+    let ico_sz = if compact { 15. } else { 18. };
+    let font_sz = if compact { 13. } else { 14. };
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
     let c = r.center().y;
     let end = r.right();
     let selected = *app_selected == Some(i);
-    let res = hit(ui, rect(279., r.top(), end - 455., 42.), ("row", i));
-    let arrow = hit(ui, rect(end - 64., r.top(), 56., 42.), ("arrow", i));
+    let res = hit(ui, rect(279., r.top(), end - 455., row_h), ("row", i));
+    let arrow = hit(ui, rect(end - 64., r.top(), 56., row_h), ("arrow", i));
     let hovered = ui.rect_contains_pointer(r);
     if selected {
         panel(ui, r, Color32::from_gray(51));
     } else {
-        shade(ui, rect(r.left(), r.top(), r.width(), 41.), 152);
+        shade(ui, rect(r.left(), r.top(), r.width(), row_h - 1.), 152);
     }
-    let star = rect(247., c - 9., 18., 18.);
+    let star = rect(247., c - ico_sz * 0.5, ico_sz, ico_sz);
     if s.fav {
         draw_icon(ui, icons.favorite.as_ref(), star, WHITE);
     } else {
@@ -218,15 +222,16 @@ fn row(
             s.day(),
         )
     };
-    draw_icon(ui, icons.lock.as_ref(), rect(280., c - 8., 18., 18.), tint(s.locked));
-    draw_icon(ui, icons.modded.as_ref(), rect(311., c - 8., 18., 18.), tint(is_mod));
-    draw_icon(ui, icons.be.as_ref(), rect(341., c - 8., 18., 18.), tint(is_be));
+    draw_icon(ui, icons.lock.as_ref(), rect(280., c - ico_sz * 0.5 + 1., ico_sz, ico_sz), tint(s.locked));
+    draw_icon(ui, icons.modded.as_ref(), rect(311., c - ico_sz * 0.5 + 1., ico_sz, ico_sz), tint(is_mod));
+    draw_icon(ui, icons.be.as_ref(), rect(341., c - ico_sz * 0.5 + 1., ico_sz, ico_sz), tint(is_be));
     let status = if valid_name {
         Color32::from_rgb(0, 255, 170)
     } else {
         MUTED
     };
-    ui.painter().circle_filled(pos2(385., c), 8., status);
+    ui.painter()
+        .circle_filled(pos2(385., c), if compact { 6.5 } else { 8. }, status);
     let label = s.display_name().unwrap_or("Server name unavailable");
     if res.hovered() {
         res.clone().on_hover_text(label);
@@ -246,8 +251,9 @@ fn row(
             format!("{} friends", friend_names.len())
         };
         let badge_w = (badge_text.chars().count() as f32 * 7.2 + 16.).clamp(48., 124.);
+        let pill_h = if compact { 18. } else { 20. };
         if name_max_w > badge_w + 48. {
-            let pill = rect(402. + name_max_w - badge_w, c - 10., badge_w, 20.);
+            let pill = rect(402. + name_max_w - badge_w, c - pill_h * 0.5, badge_w, pill_h);
             ui.painter()
                 .rect_filled(pill, 4., Color32::from_rgb(0x11, 0x3A, 0x29));
             ui.painter().rect_stroke(
@@ -259,7 +265,7 @@ fn row(
                 pill.center() - vec2(0., 0.5),
                 Align2::CENTER_CENTER,
                 &badge_text,
-                FontId::proportional(11.5),
+                FontId::proportional(if compact { 11. } else { 11.5 }),
                 Color32::from_rgb(0x88, 0xFF, 0xCC),
             );
             let tip = format!("Playing now: {}", friend_names.join(", "));
@@ -269,12 +275,12 @@ fn row(
         }
     }
     ui.painter()
-        .with_clip_rect(rect(402., r.top(), name_clip_w, 42.))
+        .with_clip_rect(rect(402., r.top(), name_clip_w, row_h))
         .display_text(
             pos2(406., c - 1.),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(14.),
+            FontId::proportional(font_sz),
             TEXT,
         );
     let center = |x: f32, label: &str, color| {
@@ -282,13 +288,13 @@ fn row(
             pos2(end - x, c - 1.),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(14.),
+            FontId::proportional(font_sz),
             color,
         );
     };
     center(465., &s.map, TEXT);
     if let Some(day) = day_opt {
-        let time = rect(end - 376., c - 9., 18., 18.);
+        let time = rect(end - 376., c - ico_sz * 0.5, ico_sz, ico_sz);
         if day {
             draw_icon(ui, icons.day.as_ref(), time, TEXT);
         } else {
@@ -323,7 +329,8 @@ fn row(
     if res.clicked() || arrow.clicked() {
         *app_selected = if selected { None } else { Some(i) };
     }
-    let join = hovered && button(ui, rect(end - 170., c - 14., 117., 28.), "JOIN", true);
+    let join_h = if compact { 22. } else { 28. };
+    let join = hovered && button(ui, rect(end - 170., c - join_h * 0.5, 117., join_h), "JOIN", true);
     if selected {
         let (detail, _) = ui.allocate_exact_size(vec2(r.width(), 316.), Sense::hover());
         panel(
@@ -486,7 +493,7 @@ fn draw_intel_card(
     let key = super::intel::key_for(s);
     let samples = key.map(|k| intel.history(k)).unwrap_or(&[]);
 
-    text(ui, bx + 10., by + 14., "Population History", 13., RED_HOVER);
+    text(ui, bx + 10., by + 14., "Population History", 13., accent_hover());
     let stats_text = if !samples.is_empty() {
         let peak = samples.iter().map(|p| p.players).max().unwrap_or(0);
         let cap = samples.last().map(|p| p.max_players).unwrap_or(0);
@@ -533,17 +540,18 @@ fn draw_intel_card(
         fill_pts.push(pos2(inner.left(), chart.bottom() - 1.));
         fill_pts.extend_from_slice(&pts);
         fill_pts.push(pos2(inner.right(), chart.bottom() - 1.));
+        let ac = accent();
         ui.painter().add(egui::Shape::convex_polygon(
             fill_pts,
-            Color32::from_rgba_unmultiplied(178, 0, 0, 48),
+            Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 48),
             Stroke::NONE,
         ));
         ui.painter()
-            .add(egui::Shape::line(pts.clone(), Stroke::new(1.8_f32, RED_HOVER)));
+            .add(egui::Shape::line(pts.clone(), Stroke::new(1.8_f32, accent_hover())));
         if let Some(&last) = pts.last() {
             ui.painter().circle_filled(last, 3.0, WHITE);
             ui.painter()
-                .circle_stroke(last, 3.0, Stroke::new(1.4_f32, RED_HOVER));
+                .circle_stroke(last, 3.0, Stroke::new(1.4_f32, accent_hover()));
         }
         let resp = ui.interact(chart, ui.id().with(("spark", i)), Sense::hover());
         if resp.hovered() {
@@ -579,7 +587,7 @@ fn draw_intel_card(
         let p = pos2(chart.center().x, cy);
         ui.painter().circle_filled(p, 3.5, WHITE);
         ui.painter()
-            .circle_stroke(p, 3.5, Stroke::new(1.5_f32, RED_HOVER));
+            .circle_stroke(p, 3.5, Stroke::new(1.5_f32, accent_hover()));
         ui.painter().display_text(
             pos2(chart.center().x, chart.bottom() - 14.),
             Align2::CENTER_CENTER,
@@ -1903,7 +1911,7 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
             } else if downloading {
                 "Wait for Steam to finish, then choose setup and join."
             } else if !ready {
-                "Choose the server owner's .preset2 or .txt list of Workshop IDs."
+                "Choose the server owner's .html, .preset2, or .txt list of Workshop IDs."
             } else if matches!(status, Some(ListStatus::Suggested { .. })) && !app.review.confirm {
                 "Check the suggested list above. The next step asks for confirmation."
             } else if subscriptions > 0 {
@@ -2263,13 +2271,18 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 );
             }
             // Skip whole offscreen ranges, accounting for the one expanded row.
+            let row_h = if app.views.compact_servers {
+                30.0_f32
+            } else {
+                ROW_H
+            };
             let start = ui.cursor().top();
             let expanded = app
                 .selected
                 .and_then(|idx| visible.iter().position(|&i| i == idx));
             let top = |i: usize| {
                 start
-                    + i as f32 * ROW_H
+                    + i as f32 * row_h
                     + if expanded.is_some_and(|j| i > j) {
                         316.
                     } else {
@@ -2324,6 +2337,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut probe_request,
                     in_compare,
                     &mut compare_toggle,
+                    row_h,
                     &mut scratch,
                 );
                 if toggled {
@@ -2479,14 +2493,14 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 pr,
                 0.,
                 if active {
-                    RED
+                    accent()
                 } else if resp.hovered() {
                     Color32::from_gray(42)
                 } else {
                     Color32::from_gray(22)
                 },
             );
-            border(ui, pr, if active { RED_HOVER } else { LINE });
+            border(ui, pr, if active { accent_hover() } else { LINE });
             ui.painter().display_text(
                 pr.center() - vec2(0., 0.5),
                 Align2::CENTER_CENTER,

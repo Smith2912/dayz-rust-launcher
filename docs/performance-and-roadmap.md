@@ -95,11 +95,12 @@ Step-by-step milestone releases gated by zero compiler/clippy warnings, zero new
 - Recent Workshop mod updates feed with 1-click Update All Outdated.
 - **Verified gates:** 121/121 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,513 Community rows at `299.7 µs` filter+sort / `165.5 µs` smart+tag / `7 ns` cached hit, `installed_theme` passed, EXE `12,472,832` B (`0.8.0`).
 
-### v0.9.0 — DayZ Config & Keybind Manager + Visual Tweaker + Power-User UI
-- `Documents\DayZ` keybind, HUD, and video config snapshot backup & restore.
-- Safe visual FPS/graphics config tweaker (`viewDistance`, `preferredObjectViewDistance`, `sceneComplexity`, `shadowZDistance`, FOV) with automatic backup.
+### v0.9.0 — DayZ Config & Keybind Manager + Visual Tweaker + Power-User UI *(Shipped in `v0.9.0`)*
+- `Documents\DayZ` keybind, HUD, and video config snapshot backup & restore (`src/dayz_config.rs`).
+- Safe visual FPS/graphics config tweaker (`viewDistance`, `preferredObjectViewDistance`, `sceneComplexity`, `shadowZDistance`, FOV, `headBob`, `mouseSmoothing`, `VSync`, `PostFX`, `FXAA`) with automatic backup.
 - Official `.html` preset import + drag-and-drop file import onto the launcher window.
-- Compact Pro server table density and optional accent themes.
+- Compact Pro server table density (`30px` rows) and optional accent themes (`DayZ Red`, `Tactical Olive`, `Frostline Cyan`, `Amber Night`).
+- **Verified gates:** 127/127 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,513 Community rows at `266.7 µs` filter+sort / `158.3 µs` smart+tag / `7 ns` cached hit, `installed_theme` passed, EXE `12,750,848` B (`0.9.0`).
 
 ### v1.0.0 — Local Test Server / Offline Practice Mode & Final 1.0 Release
 - One-click local `DayZServer_x64.exe` / offline practice mode using the active mod preset, wired into Mod Graph and Crash Analyzer.
