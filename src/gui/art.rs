@@ -237,8 +237,10 @@ fn table(bytes: &[u8]) -> Option<Images> {
         }
         let raw = bytes.get(pos..pos + len)?;
         let key: String = raw
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .map_while(|v| char::from_u32(v as u32))
             .collect();
         let Some(name) = key.strip_prefix("themes/defaultstyle/images/") else {

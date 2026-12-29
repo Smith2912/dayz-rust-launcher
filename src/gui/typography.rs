@@ -418,7 +418,7 @@ fn raster(size: f32, bold: bool) -> Option<CachedRaster> {
             analysis
                 .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut mask)
                 .ok()?;
-            for (dst, rgb) in alpha[row * w * cell..].iter_mut().zip(mask.chunks_exact(3)) {
+            for (dst, rgb) in alpha[row * w * cell..].iter_mut().zip(mask.as_chunks::<3>().0) {
                 *dst = LEVELS[(rgb[1] as usize * 6 + 127) / 255];
             }
         }

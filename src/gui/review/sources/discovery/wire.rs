@@ -54,8 +54,10 @@ pub(super) fn verify(server: &Key, raw: Vec<u8>, at: u64) -> Option<Report> {
         .verify(body, &auth[32..])
         .ok()?;
     let mods = body[HEADER..]
-        .chunks_exact(8)
-        .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&b| u64::from_be_bytes(b))
         .collect::<Vec<_>>();
     valid_ids(&mods).then_some(Report { signer, mods, raw })
 }
