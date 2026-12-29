@@ -269,6 +269,23 @@ Built on top of `v0.8.0` with zero new crate dependencies and zero `cargo clippy
 
 `installed_theme` passed in `0.04 s`.
 
+### v1.0.0 Local Test Server, Offline Practice Mode & Final 1.0 Verification
+
+Built on top of `v0.9.0` with zero new crate dependencies and zero `cargo clippy --all-targets -- -D warnings` lints (**133 passed, 0 failed, 18 ignored**).
+
+- **Multi-library `DayZServer_x64.exe` discovery (`src/locator.rs`):** Adds `locate_server_dir(game_dir)` checking `DAYZ_SERVER_DIR`, sibling `DayZServer` directory, all `libraryfolders.vdf` Steam libraries, and standard `C:`–`G:` Steam paths.
+- **Isolated local server sandbox (`src/local_server.rs`, `src/gui.rs`, `src/gui/pages.rs`, `src/gui/servers_page.rs`):** Persists `local-server.json` and writes `serverDZ.cfg`, `server-mods.par`, and `-profiles=` logs strictly under `%LOCALAPPDATA%\dayz-launcher-rs\local-server-v1\`. Discovers official and custom `mpmissions` folders, sanitizes `hostname`/`mission`, runs a background `local-server-supervisor` thread polling loopback `A2S_INFO` (with `0x41` challenge handling) every 1 s, and uses `next_launch_be_override` so local `BattlEye = 0` practice never mutates the public server `use_be` setting. `on_exit` signals and joins the supervisor thread so closing the launcher never leaves an orphaned `DayZServer_x64.exe`.
+- **Server crash/RPT diagnostics (`src/diagnostics.rs`):** Factors out `analyze_in_dir()` to inspect whichever of `DayZ_x64_*.RPT` or `DayZServer_x64_*.RPT` is newer and exposes `analyze_server_logs()` for automatic unexpected-exit analysis and the modal's **Analyze Logs** button.
+
+#### Local browser benchmark (`v1.0.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 290 | `623.8 µs` | `8.192 µs` (86 hits) | `3.234 µs` (16 hits) | `14 ns` | `119 ns` |
+| Community | 9,513 | `11.051 ms` | `287.1 µs` (3,338 hits) | `189.7 µs` (2,273 hits) | `11 ns` | `1.092 µs` |
+
+`installed_theme` passed in `0.02 s`.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

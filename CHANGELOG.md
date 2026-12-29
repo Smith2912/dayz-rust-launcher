@@ -2,6 +2,12 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
+## v1.0.0 — Local Test Server, Offline Practice Mode & 1.0 Release
+- **Isolated local test server & offline practice mode (`src/local_server.rs`):** Launches `DayZServer_x64.exe` strictly inside `%LOCALAPPDATA%\dayz-launcher-rs\local-server-v1\` with generated `serverDZ.cfg`, `server-mods.par`, and isolated `profiles\` logs (never modifying Steam `DayZServer` files). Accessible from **Play → Local Test Server / Practice…** and **Servers → LAN → Local Test Server…**.
+- **Multi-library `DayZServer_x64.exe` discovery (`src/locator.rs`):** Finds DayZ Server across `DAYZ_SERVER_DIR`, sibling installs, Steam `libraryfolders.vdf`, and standard `C:`–`G:` Steam libraries, with a one-click Steam install link (`steam://install/223350`) when missing.
+- **Mod Graph pre-check, loopback A2S readiness & auto-join:** Flags dependency/order/conflict issues before booting, polls `127.0.0.1:<query_port>` every 1 s on a background supervisor thread until live, optionally auto-joins with a temporary BattlEye override (leaving public server `use_be` untouched), shows footer status with **Open** / **Stop**, and cleanly stops the server on launcher exit.
+- **Server `.RPT` crash diagnostics (`src/diagnostics.rs`):** Extended `diagnostics` with `analyze_server_logs()` to parse `DayZServer_x64_*.RPT` alongside `crash_*.log` / `script_*.log` on unexpected exit or on demand (**Analyze Logs**).
+
 ## v0.9.0 — DayZ Config & Keybind Manager, Visual Tweaker & Power-User UI
 - **`Documents\DayZ` config & keybind snapshot manager (`src/dayz_config.rs`):** Discovers the user's real Documents folder via Windows Shell registry keys, saves named snapshots of `DayZ.cfg`, `*_settings.DayZProfile`, and `*.dayz_preset_*.xml` keybinds (excluding logs and `chars.DayZProfile`) under `%LOCALAPPDATA%\dayz-launcher-rs\config-snapshots-v1`, creates automatic `auto-backup-original` / `auto-backup-latest` backups before every edit or restore, and supports safe atomic restore.
 - **Safe visual FPS & graphics tweaker:** Losslessly updates `viewDistance`, `preferredObjectViewDistance`, `sceneComplexity`, `shadowZDistance`, `fov` (with 16:9 horizontal readout), `headBob`, `mouseSmoothing`, `VSync`, `PostFX`, and `FXAA` while preserving comments, line endings, resolution, and player name. Includes **Competitive FPS**, **Balanced**, and **High Quality** presets (preserving current FOV).

@@ -2533,15 +2533,33 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     } else {
         text(ui, 247., bottom - 28., note, 14., MUTED);
     }
-    if cmp_count > 0
-        && button(
+    let mut left_btn_x = right - 164.;
+    if cmp_count > 0 {
+        left_btn_x -= 142.;
+        if button(
             ui,
-            rect(right - 306., bottom - 46., 132., 35.),
+            rect(left_btn_x, bottom - 46., 132., 35.),
             &format!("Compare ({cmp_count}/2)"),
             false,
-        )
-    {
-        app.compare_open = true;
+        ) {
+            app.compare_open = true;
+        }
+    }
+    if app.tab == ServerList::Lan {
+        let ls_label = if matches!(app.local_server_state, super::LocalServerState::Idle) {
+            "Local Test Server…"
+        } else {
+            "Local Server Active…"
+        };
+        left_btn_x -= 166.;
+        if button(
+            ui,
+            rect(left_btn_x, bottom - 46., 156., 35.),
+            ls_label,
+            false,
+        ) {
+            app.open_local_server_modal();
+        }
     }
     if button(
         ui,

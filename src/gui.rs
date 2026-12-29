@@ -157,7 +157,29 @@ enum GuiEvent {
     NewsFetched(Result<NewsCache, String>),
     DownloadEstimate(u64, telemetry::DownloadEstimate),
     PingProbeReady((String, u32), telemetry::PingProbeResult),
+    LocalServerReady(u16),
+    LocalServerExited {
+        code: Option<i32>,
+        user_stopped: bool,
+    },
     ServerDetail(String, u32, String, String, u32, u32, u32), // ip, port, name, map, players, max, ping_ms
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalServerState {
+    Idle,
+    Starting {
+        pid: u32,
+        port: u16,
+        query_port: u16,
+        started: std::time::Instant,
+    },
+    Ready {
+        pid: u32,
+        port: u16,
+        query_port: u16,
+        started: std::time::Instant,
+    },
 }
 
 #[derive(Clone)]
@@ -232,6 +254,16 @@ pub struct LauncherApp {
     pub(super) config_snapshot_name: String,
     pub(super) config_notice: Option<(String, bool)>,
     pub(super) config_restore_confirm: Option<String>,
+    pub(super) local_server_open: bool,
+    pub(super) local_server_cfg: crate::local_server::LocalServerConfig,
+    pub(super) local_server_dir: Option<std::path::PathBuf>,
+    pub(super) local_server_missions: Vec<crate::local_server::MissionOption>,
+    pub(super) local_server_state: LocalServerState,
+    local_server_stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    local_server_thread: Option<std::thread::JoinHandle<()>>,
+    pub(super) local_server_notice: Option<(String, bool)>,
+    pub(super) local_server_reset_confirm: bool,
+    next_launch_be_override: Option<bool>,
     pending_uri: Option<crate::protocol::ConnectUri>,
     session_be_events: Vec<(crate::executor::BattlEyeStatusCode, Option<String>)>,
     pub(super) diagnosis: Option<crate::diagnostics::Diagnosis>,
@@ -546,6 +578,16 @@ impl LauncherApp {
             config_snapshot_name: String::new(),
             config_notice: None,
             config_restore_confirm: None,
+            local_server_open: false,
+            local_server_cfg: crate::local_server::LocalServerConfig::default(),
+            local_server_dir: None,
+            local_server_missions: Vec::new(),
+            local_server_state: LocalServerState::Idle,
+            local_server_stop_flag: None,
+            local_server_thread: None,
+            local_server_notice: None,
+            local_server_reset_confirm: false,
+            next_launch_be_override: None,
             pending_uri: (!offline).then(|| cmd.connect_uri.clone()).flatten(),
             session_be_events: Vec::new(),
             diagnosis: None,
@@ -776,6 +818,224 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn open_local_server_modal(&mut self) {
+        self.local_server_open = true;
+        self.local_server_notice = None;
+        self.local_server_reset_confirm = false;
+        if let Some(sandbox) = crate::local_server::sandbox_root() {
+            if matches!(self.local_server_state, LocalServerState::Idle) {
+                self.local_server_cfg = crate::local_server::LocalServerConfig::load(&sandbox);
+            }
+        }
+        let custom = self.local_server_cfg.custom_server_dir.clone();
+        self.local_server_dir = custom
+            .filter(|d| d.join(crate::locator::SERVER_EXE_64).is_file())
+            .or_else(|| crate::locator::locate_server_dir(&self.paths.game_dir));
+        self.local_server_missions = self
+            .local_server_dir
+            .as_deref()
+            .map(crate::local_server::discover_missions)
+            .unwrap_or_default();
+        if !self.local_server_missions.is_empty()
+            && !self
+                .local_server_missions
+                .iter()
+                .any(|m| m.folder == self.local_server_cfg.mission)
+        {
+            self.local_server_cfg.mission = self.local_server_missions[0].folder.clone();
+        }
+        if !self.offline() {
+            self.recompute_mod_graph();
+        }
+    }
+
+    pub(super) fn start_local_server(&mut self) {
+        if !matches!(self.local_server_state, LocalServerState::Idle) {
+            return;
+        }
+        let Some(srv_dir) = self.local_server_dir.clone() else {
+            self.local_server_notice = Some((
+                "DayZServer_x64.exe not found. Install DayZ Server in Steam first.".into(),
+                true,
+            ));
+            return;
+        };
+        let Some(sandbox) = crate::local_server::sandbox_root() else {
+            self.local_server_notice = Some(("Could not resolve LOCALAPPDATA sandbox.".into(), true));
+            return;
+        };
+        if let Err(e) = self.local_server_cfg.save(&sandbox) {
+            self.local_server_notice = Some((format!("Could not save settings: {e}"), true));
+            return;
+        }
+        let enabled_paths: Vec<String> = self
+            .mod_list
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.path.clone())
+            .collect();
+        let abs_mods = if self.local_server_cfg.use_active_mods {
+            crate::local_server::resolve_mod_paths(&self.paths.game_dir, &enabled_paths)
+        } else {
+            Vec::new()
+        };
+        let prep = match crate::local_server::prepare_launch(
+            &srv_dir,
+            &sandbox,
+            &self.local_server_cfg,
+            &abs_mods,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.local_server_notice = Some((e.to_string(), true));
+                return;
+            }
+        };
+        let clamped_cfg = self.local_server_cfg.clone().clamped();
+        let port = clamped_cfg.port;
+        let query_port = clamped_cfg.query_port();
+        let mut child = match std::process::Command::new(&prep.exe)
+            .args(&prep.args)
+            .current_dir(&srv_dir)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.local_server_notice = Some((format!("Failed to start DayZServer: {e}"), true));
+                return;
+            }
+        };
+        let pid = child.id();
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop_flag.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        let handle = std::thread::Builder::new()
+            .name("local-server-supervisor".into())
+            .spawn(move || {
+                let mut ready = false;
+                let mut last_probe = std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or_else(std::time::Instant::now);
+                loop {
+                    if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = tx.send(GuiEvent::LocalServerExited {
+                            code: None,
+                            user_stopped: true,
+                        });
+                        ctx.request_repaint();
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let _ = tx.send(GuiEvent::LocalServerExited {
+                                code: status.code(),
+                                user_stopped: false,
+                            });
+                            ctx.request_repaint();
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            let _ = tx.send(GuiEvent::LocalServerExited {
+                                code: None,
+                                user_stopped: false,
+                            });
+                            ctx.request_repaint();
+                            break;
+                        }
+                    }
+                    if !ready && last_probe.elapsed() >= Duration::from_secs(1) {
+                        last_probe = std::time::Instant::now();
+                        if crate::local_server::probe_loopback_a2s(query_port) {
+                            ready = true;
+                            let _ = tx.send(GuiEvent::LocalServerReady(port));
+                            ctx.request_repaint();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            })
+            .ok();
+        self.local_server_stop_flag = Some(stop_flag);
+        self.local_server_thread = handle;
+        self.local_server_state = LocalServerState::Starting {
+            pid,
+            port,
+            query_port,
+            started: std::time::Instant::now(),
+        };
+        self.local_server_notice = Some((
+            format!("Starting DayZServer (PID {pid}) on port {port}… waiting for A2S ready."),
+            false,
+        ));
+        self.push_log(format!(
+            "Started local test server (PID {pid}) on 127.0.0.1:{port} (query {query_port})."
+        ));
+    }
+
+    pub(super) fn stop_local_server(&mut self, wait_exit: bool) {
+        if let Some(flag) = self.local_server_stop_flag.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if wait_exit {
+            if let Some(handle) = self.local_server_thread.take() {
+                let _ = handle.join();
+            }
+            self.local_server_state = LocalServerState::Idle;
+        } else if !matches!(self.local_server_state, LocalServerState::Idle) {
+            self.local_server_notice = Some(("Stopping local server…".into(), false));
+        }
+    }
+
+    pub(super) fn join_local_server(&mut self) {
+        let port = match self.local_server_state {
+            LocalServerState::Ready { port, .. } | LocalServerState::Starting { port, .. } => port,
+            LocalServerState::Idle => self.local_server_cfg.clone().clamped().port,
+        };
+        if self.running {
+            self.local_server_notice = Some(("A DayZ client launch is already active.".into(), true));
+            return;
+        }
+        let with_mods = self.local_server_cfg.use_active_mods;
+        self.next_launch_be_override = Some(!self.local_server_cfg.disable_battleye);
+        self.local_server_open = false;
+        self.launch_to(with_mods, Some(("127.0.0.1", port)), vec![], None);
+        if !self.running {
+            self.next_launch_be_override = None;
+        }
+    }
+
+    pub(super) fn analyze_local_server_logs(&mut self, exit_code: Option<i32>) {
+        let Some(sandbox) = crate::local_server::sandbox_root() else {
+            return;
+        };
+        let profiles = sandbox.join("profiles");
+        let mods: Vec<crate::diagnostics::ModHint> = self
+            .mod_list
+            .iter()
+            .map(|m| crate::diagnostics::ModHint {
+                name: m.display.clone(),
+                steam_id: m.steam_id,
+                path: m.path.clone(),
+            })
+            .collect();
+        let game_dir = Some(self.paths.game_dir.clone());
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        std::thread::Builder::new()
+            .name("server-diagnostics".into())
+            .spawn(move || {
+                let diag =
+                    crate::diagnostics::analyze_server_logs(profiles, exit_code, mods, game_dir);
+                let _ = tx.send(GuiEvent::DiagnosisReady(Box::new(diag)));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
     pub(super) fn refresh_mod_timestamps(&mut self) {
         let Some(client) = self.steam.client.as_ref() else {
             return;
@@ -808,6 +1068,7 @@ impl eframe::App for LauncherApp {
     }
     #[cfg(feature = "glow-backend")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_local_server(true);
         self.park_servers();
         self.steam.save_partial_lists();
         self.intel
@@ -821,6 +1082,7 @@ impl eframe::App for LauncherApp {
     }
     #[cfg(not(feature = "glow-backend"))]
     fn on_exit(&mut self) {
+        self.stop_local_server(true);
         self.park_servers();
         self.steam.save_partial_lists();
         self.intel
@@ -1146,6 +1408,36 @@ impl eframe::App for LauncherApp {
                                 Color32::from_rgb(0x00, 0xFF, 0xAA),
                             );
                         }
+                    }
+                }
+                if self.watcher.target.is_none() {
+                    if let LocalServerState::Starting { port, .. }
+                    | LocalServerState::Ready { port, .. } = self.local_server_state
+                    {
+                        let ready = matches!(self.local_server_state, LocalServerState::Ready { .. });
+                        let cy = footer.center().y - 1.;
+                        let msg = if ready {
+                            format!("Local Server :{port} (Ready)")
+                        } else {
+                            format!("Local Server :{port} (Starting…)")
+                        };
+                        if widgets::button(ui, rect(w - 86., cy - 12., 64., 24.), "Stop", false) {
+                            self.stop_local_server(false);
+                        }
+                        if widgets::button(ui, rect(w - 156., cy - 12., 64., 24.), "Open", false) {
+                            self.open_local_server_modal();
+                        }
+                        ui.painter().display_text(
+                            pos2(w - 166., cy),
+                            Align2::RIGHT_CENTER,
+                            msg,
+                            FontId::proportional(13.),
+                            if ready {
+                                Color32::from_rgb(0x00, 0xE0, 0x90)
+                            } else {
+                                Color32::from_rgb(0xE0, 0xA8, 0x2E)
+                            },
+                        );
                     }
                 }
                 for i in 0..4 {
@@ -1798,7 +2090,8 @@ impl LauncherApp {
         }
     }
     fn start_verified(&mut self, params: Vec<String>) {
-        let use_be = self.use_be && !parameters_contains_server(&params);
+        let use_be = self.next_launch_be_override.take().unwrap_or(self.use_be)
+            && !parameters_contains_server(&params);
         tracing::info!(
             "Launch requested: BattlEye={use_be}, arguments={}, server selected={}",
             params.len(),
@@ -1908,6 +2201,51 @@ impl LauncherApp {
                 GuiEvent::PingProbeReady(key, res) => {
                     self.ping_probing.remove(&key);
                     self.ping_probes.insert(key, res);
+                }
+                GuiEvent::LocalServerReady(port) => {
+                    if let LocalServerState::Starting {
+                        pid,
+                        query_port,
+                        started,
+                        ..
+                    } = self.local_server_state
+                    {
+                        self.local_server_state = LocalServerState::Ready {
+                            pid,
+                            port,
+                            query_port,
+                            started,
+                        };
+                        self.local_server_notice = Some((
+                            format!("Local server is ready on 127.0.0.1:{port}."),
+                            false,
+                        ));
+                        self.push_log(format!("Local test server is ready on 127.0.0.1:{port}."));
+                        if self.local_server_cfg.auto_join && !self.running {
+                            self.join_local_server();
+                        }
+                    }
+                }
+                GuiEvent::LocalServerExited { code, user_stopped } => {
+                    self.local_server_state = LocalServerState::Idle;
+                    self.local_server_stop_flag = None;
+                    if let Some(handle) = self.local_server_thread.take() {
+                        let _ = handle.join();
+                    }
+                    if user_stopped {
+                        self.local_server_notice =
+                            Some(("Local test server stopped cleanly.".into(), false));
+                        self.push_log("Local test server stopped.");
+                    } else {
+                        self.local_server_notice = Some((
+                            format!("Local test server exited (code {code:?})."),
+                            code != Some(0),
+                        ));
+                        self.push_log(format!("Local test server exited with code {code:?}."));
+                        if !self.offline() && code != Some(0) {
+                            self.analyze_local_server_logs(code);
+                        }
+                    }
                 }
                 GuiEvent::ArtReady(decoded) => {
                     let t = std::time::Instant::now();

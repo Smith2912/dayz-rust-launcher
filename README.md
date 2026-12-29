@@ -10,6 +10,7 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
+- **One-click Local Test Server and offline practice mode.** Open the arrow beside **Play** and pick **Local Test Server / Practice…** (or click **Local Test Server…** on the **LAN** tab) to spin up your own isolated DayZ server with your active mod list, chosen map, time of day, and optional auto-join—without touching your Steam server files or saved presets. It checks your mods for load-order or dependency issues before starting and reads server crash logs if anything goes wrong.
 - **Back up keybinds, HUD, and video settings in one click.** Open **Game Config…** on the **Parameters** page (or in **Options**) to save and restore named snapshots of your DayZ controls and settings before major patches or experiments. Logs and character saves are skipped automatically.
 - **Safe FPS and graphics tweaker with automatic backup.** Tune view distance, object distance, scene detail, shadows, field of view (with live widescreen readout), head bob, mouse smoothing, VSync, PostFX, and FXAA with sliders or **Competitive FPS**, **Balanced**, and **High Quality** presets. Every change backs up your original and previous settings first while leaving your resolution and player name untouched.
 - **Import official `.html` mod lists and drag-and-drop anywhere.** Drop a `.html`, `.preset2`, or `.txt` mod list right onto the launcher window to load it into **Mods**—or straight into the server Join screen if it's open—preserving the exact mod order.
@@ -80,6 +81,7 @@ Click any screenshot to see it full size.
 | Sharing a mod list & checking dependencies | Export/import `.html` files and find broken load orders by launching and crashing. | One-message copy-paste pack codes plus automatic missing-dependency, load-order and conflict checking right on the **Mods** page. |
 | Managing mod disk space & downloads | Clean folders manually and switch to Steam to check download progress. | Built-in **Disk Cleaner** showing GB per mod (with safe confirmation) plus live MB/s progress bars and ETA inside the launcher. |
 | Launch profiles & performance tweaks | Toggle individual checkboxes and edit command-line options by hand every time. | Save switchable launch profiles (optionally linked to a mod preset) and apply one-click **High FPS**, **Fast Borderless**, or **Creator** presets right on the **Parameters** page. |
+| Test mods offline or practice solo | Set up dedicated server config files, ports, and batch scripts manually. | Pick **Play → Local Test Server / Practice…**, choose your map and time, and launch an isolated local server using your active mods—with automatic readiness detection, optional auto-join, and crash-log analysis. |
 | Knowing when a server updates its mods or wipes | Discover mod updates after clicking play and hunt Discord for wipe dates and rules. | See added, updated, and removed mods right in the Join screen, plus an optional verified **Owner Info** card with Discord, website, wipe dates, and rules. |
 
 **What happened on a real server?** On one heavily modded server, the vanilla launcher showed the warning and an empty list. In a separate test on the same server, my launcher found all **79 mods** the server listed. All 79 were already installed. DayZ loaded them in order and connected successfully.
@@ -103,7 +105,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 *I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.9.0 keeps the v0.2.0 speed baseline** (`~0.16–0.27 ms` search/filter/sort across `9,513` servers, `7 ns` cached frames).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2–0.3 milliseconds** when your filters change (and essentially zero while idle). **v1.0.0 keeps the v0.2.0 speed baseline** (`~0.19–0.29 ms` search/filter/sort across `9,513` servers, `11 ns` cached frames).
 - **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
 - **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 

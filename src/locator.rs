@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const GAME_EXE_64: &str = "DayZ_x64.exe";
+pub const SERVER_EXE_64: &str = "DayZServer_x64.exe";
 pub const BATTLEYE_EXE: &str = "DayZ_BE.exe";
 
 #[derive(Debug, thiserror::Error)]
@@ -235,6 +236,52 @@ pub fn locate_game_dir() -> Result<PathBuf, LocateError> {
         .ok_or(LocateError::NotFound)
 }
 
+pub fn locate_server_dir(game_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("DAYZ_SERVER_DIR").map(PathBuf::from) {
+        if p.join(SERVER_EXE_64).is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(sibling) = game_dir.parent().map(|p| p.join("DayZServer")) {
+        if sibling.join(SERVER_EXE_64).is_file() {
+            return Some(sibling);
+        }
+    }
+    let mut checked = HashSet::new();
+    for root in steam_roots() {
+        let mut candidates = vec![root.clone()];
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            candidates.extend(parse_library_folders_vdf(&text));
+        }
+        for lib in candidates {
+            let key = lib.to_string_lossy().to_ascii_lowercase();
+            if !checked.insert(key) {
+                continue;
+            }
+            let srv = Path::new(&lib)
+                .join("steamapps")
+                .join("common")
+                .join("DayZServer");
+            if srv.join(SERVER_EXE_64).is_file() {
+                return Some(srv);
+            }
+        }
+    }
+    [
+        r"C:\Program Files (x86)\Steam\steamapps\common\DayZServer",
+        r"C:\Program Files\Steam\steamapps\common\DayZServer",
+        r"D:\Steam\steamapps\common\DayZServer",
+        r"D:\SteamLibrary\steamapps\common\DayZServer",
+        r"E:\SteamLibrary\steamapps\common\DayZServer",
+        r"F:\SteamLibrary\steamapps\common\DayZServer",
+        r"G:\SteamLibrary\steamapps\common\DayZServer",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.join(SERVER_EXE_64).is_file())
+}
+
 #[derive(Clone)]
 pub struct GamePaths {
     pub game_dir: PathBuf,
@@ -333,5 +380,24 @@ mod tests {
     }
 "#;
         assert!(parse_library_folders_vdf(vdf).is_empty());
+    }
+
+    #[test]
+    fn locate_server_dir_finds_sibling_install() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dayz-rs-loc-{}-{nanos}",
+            std::process::id()
+        ));
+        let game = root.join("DayZ");
+        let srv = root.join("DayZServer");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&srv).unwrap();
+        std::fs::write(srv.join(SERVER_EXE_64), b"stub").unwrap();
+        assert_eq!(locate_server_dir(&game), Some(srv));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

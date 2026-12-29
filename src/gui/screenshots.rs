@@ -35,6 +35,7 @@ const CASES: &[&str] = &[
     "options-bottom",
     "options-mods",
     "config-modal",
+    "local-server",
     "servers-compact",
     "play-menu",
     "news",
@@ -138,9 +139,8 @@ impl Run {
                 }
                 "battleye" => Page::BattlEye,
                 "dlc" => Page::Dlc,
-                "options" | "options-bottom" | "options-mods" | "config-modal" | "play-menu" => {
-                    Page::Options
-                }
+                "options" | "options-bottom" | "options-mods" | "config-modal" | "local-server"
+                | "play-menu" => Page::Options,
                 "mods" | "mod-detail" | "mod-actions" | "mods-menu" | "mods-list"
                 | "mod-expanded" | "presets" | "preset-save-as" => Page::Mods,
                 _ => Page::Servers,
@@ -183,6 +183,19 @@ impl Run {
                 app.config_visual = crate::dayz_config::VisualConfig::default();
             } else {
                 app.config_modal_open = false;
+            }
+            if name == "local-server" {
+                app.local_server_open = true;
+                app.local_server_dir = crate::locator::locate_server_dir(&app.paths.game_dir);
+                app.local_server_missions = app
+                    .local_server_dir
+                    .as_deref()
+                    .map(crate::local_server::discover_missions)
+                    .unwrap_or_default();
+                app.local_server_notice = None;
+                app.local_server_state = LocalServerState::Idle;
+            } else {
+                app.local_server_open = false;
             }
             app.views.options_menu = name == "options-menu";
             app.views.play_menu = name == "play-menu";

@@ -714,22 +714,42 @@ pub fn default_logs_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DayZ"))
 }
 
-pub fn analyze_latest(
+fn newest_rpt(dir: &Path, recent_only: bool) -> Option<PathBuf> {
+    let client = newest_file(dir, "DayZ_x64_", ".RPT", recent_only);
+    let server = newest_file(dir, "DayZServer_x64_", ".RPT", recent_only);
+    match (client, server) {
+        (Some(c), Some(s)) => {
+            let ct = c.metadata().and_then(|m| m.modified()).ok();
+            let st = s.metadata().and_then(|m| m.modified()).ok();
+            if st >= ct {
+                Some(s)
+            } else {
+                Some(c)
+            }
+        }
+        (c, s) => c.or(s),
+    }
+}
+
+fn analyze_in_dir(
+    logs_dir: Option<PathBuf>,
     exit_code: Option<i32>,
     be_events: Vec<(BattlEyeStatusCode, Option<String>)>,
     mods: Vec<ModHint>,
     game_dir: Option<PathBuf>,
     recent_only: bool,
 ) -> Diagnosis {
-    let logs_dir = default_logs_dir().filter(|p| p.is_dir());
     let rpt = logs_dir
         .as_deref()
-        .and_then(|d| newest_file(d, "DayZ_x64_", ".RPT", recent_only));
+        .and_then(|d| newest_rpt(d, recent_only));
     let crash = logs_dir
         .as_deref()
         .and_then(|d| newest_file(d, "crash_", ".log", recent_only));
     let script = rpt.as_deref().and_then(|p| {
-        let stamp = p.file_stem()?.to_str()?.strip_prefix("DayZ_x64_")?;
+        let stem = p.file_stem()?.to_str()?;
+        let stamp = stem
+            .strip_prefix("DayZServer_x64_")
+            .or_else(|| stem.strip_prefix("DayZ_x64_"))?;
         let candidate = p.parent()?.join(format!("script_{stamp}.log"));
         candidate.is_file().then_some(candidate)
     });
@@ -748,6 +768,27 @@ pub fn analyze_latest(
         source,
         logs_dir,
     )
+}
+
+pub fn analyze_latest(
+    exit_code: Option<i32>,
+    be_events: Vec<(BattlEyeStatusCode, Option<String>)>,
+    mods: Vec<ModHint>,
+    game_dir: Option<PathBuf>,
+    recent_only: bool,
+) -> Diagnosis {
+    let logs_dir = default_logs_dir().filter(|p| p.is_dir());
+    analyze_in_dir(logs_dir, exit_code, be_events, mods, game_dir, recent_only)
+}
+
+pub fn analyze_server_logs(
+    logs_dir: PathBuf,
+    exit_code: Option<i32>,
+    mods: Vec<ModHint>,
+    game_dir: Option<PathBuf>,
+) -> Diagnosis {
+    let dir = logs_dir.is_dir().then_some(logs_dir);
+    analyze_in_dir(dir, exit_code, Vec::new(), mods, game_dir, false)
 }
 
 #[cfg(test)]
@@ -889,5 +930,33 @@ mod tests {
 
         let clean = analyze_logs(Some(0), &[], None, None, None, &[], None, None, None);
         assert_eq!(clean.severity, Severity::Info);
+    }
+
+    #[test]
+    fn server_rpt_mod_error_identifies_culprit_and_redacts_path() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dayz-rs-srv-diag-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rpt = dir.join("DayZServer_x64_2026-12-28_22-00-00.RPT");
+        fs::write(
+            &rpt,
+            "ERROR: Missing addon in C:\\Users\\Bob\\Steam\\steamapps\\common\\DayZ\\!dzbl\\@CoolWeapons_2999000111\\addons\\coolweapons.pbo\n",
+        )
+        .unwrap();
+        let d = analyze_server_logs(dir.clone(), Some(1), sample_mods(), None);
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.culprit_mod.as_ref().and_then(|m| m.steam_id),
+            Some(2999000111)
+        );
+        assert!(!d.details.join(" ").contains("Bob"));
+        assert!(d.details.join(" ").contains("%USERPROFILE%"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

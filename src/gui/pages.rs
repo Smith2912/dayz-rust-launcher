@@ -292,11 +292,20 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
         }
     }
     if app.views.play_menu {
-        let r = rect(20., h - 121., 200., 38.);
-        if menu(ui, "play_menu", r, &["Play without mods"]).is_some() {
+        let r = rect(20., h - 159., 212., 76.);
+        if let Some(idx) = menu(
+            ui,
+            "play_menu",
+            r,
+            &["Play without mods", "Local Test Server / Practice…"],
+        ) {
             app.views.play_menu = false;
-            if !app.running {
-                app.launch(false);
+            if idx == 0 {
+                if !app.running {
+                    app.launch(false);
+                }
+            } else {
+                app.open_local_server_modal();
             }
         }
         if dismissed(ui, r.union(rect(188., h - 83., 32., 60.))) {
@@ -478,6 +487,425 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
     }
     if app.config_modal_open {
         dayz_config_modal(ui, app, w, h);
+    }
+    if app.local_server_open {
+        local_server_modal(ui, app, w, h);
+    }
+}
+
+fn local_server_modal(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
+    let mut close = false;
+    let mut start = false;
+    let mut stop = false;
+    let mut join = false;
+    let mut open_mod_graph = false;
+    let mut open_sandbox = false;
+    let mut analyze_logs = false;
+    let mut reset_sandbox = false;
+
+    let is_running = !matches!(app.local_server_state, LocalServerState::Idle);
+    let is_ready = matches!(app.local_server_state, LocalServerState::Ready { .. });
+    let srv_found = app.local_server_dir.is_some();
+
+    egui::Area::new(egui::Id::new("local-server-modal"))
+        .fixed_pos(pos2(0., 0.))
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let (screen, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            shade(ui, screen, 185);
+            let box_w = 760.0_f32.min((w - 40.).max(540.));
+            let box_h = 550.0_f32.min((h - 48.).max(400.));
+            let r = Rect::from_center_size(screen.center(), vec2(box_w, box_h));
+            let x = r.left();
+            let y = r.top();
+            ui.painter().rect_filled(r, 0., Color32::from_gray(17));
+            border(ui, r, accent());
+            ui.painter()
+                .rect_filled(rect(x, y, box_w, 40.), 0., Color32::from_gray(26));
+            ui.painter().rect_filled(rect(x, y, 4., 40.), 0., accent());
+            text(
+                ui,
+                x + 16.,
+                y + 20.,
+                "Local Test Server / Offline Practice Mode",
+                16.,
+                WHITE,
+            );
+            if hit(ui, rect(r.right() - 38., y, 38., 40.), "ls-close").clicked() {
+                close = true;
+            }
+            for dir in [-1., 1.] {
+                let c = pos2(r.right() - 19., y + 20.);
+                ui.painter().line_segment(
+                    [c + vec2(-5., -5. * dir), c + vec2(5., 5. * dir)],
+                    Stroke::new(2.0_f32, WHITE),
+                );
+            }
+
+            let mut cy = y + 50.;
+            // Server installation & live status bar
+            let status_r = rect(x + 16., cy, box_w - 32., 34.);
+            let (s_bg, s_br, s_msg, s_fg) = match app.local_server_state {
+                LocalServerState::Ready { pid, port, .. } => (
+                    Color32::from_rgb(0x11, 0x3A, 0x29),
+                    Color32::from_rgb(0x00, 0xD0, 0x84),
+                    format!("Server Ready · 127.0.0.1:{port} (PID {pid})"),
+                    Color32::from_rgb(0x88, 0xFF, 0xCC),
+                ),
+                LocalServerState::Starting { pid, port, started, .. } => (
+                    Color32::from_rgb(0x52, 0x34, 0x0A),
+                    Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                    format!(
+                        "Starting DayZServer on :{port} (PID {pid}, {}s)…",
+                        started.elapsed().as_secs()
+                    ),
+                    Color32::from_rgb(0xFF, 0xD6, 0x85),
+                ),
+                LocalServerState::Idle => {
+                    if let Some(dir) = &app.local_server_dir {
+                        (
+                            Color32::from_gray(26),
+                            LINE,
+                            format!(
+                                "Found DayZServer_x64.exe ({} missions) · isolated sandbox",
+                                app.local_server_missions.len()
+                            ),
+                            if dir.exists() { TEXT } else { MUTED },
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(0x42, 0x10, 0x10),
+                            RED_HOVER,
+                            "DayZServer_x64.exe not installed. Install DayZ Server (App 223350) in Steam.".to_owned(),
+                            Color32::from_rgb(0xFF, 0x9E, 0x9E),
+                        )
+                    }
+                }
+            };
+            ui.painter().rect_filled(status_r, 0., s_bg);
+            border(ui, status_r, s_br);
+            text(ui, status_r.left() + 10., status_r.center().y, s_msg, 12.5, s_fg);
+            if !srv_found && button(ui, rect(status_r.right() - 150., status_r.top() + 4., 142., 26.), "Install in Steam ↗", true) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("steam://install/223350"));
+            }
+            cy += 42.;
+
+            // Mod Graph Pre-Check banner
+            let issue_count = app.mod_graph_report.issues.len();
+            let enabled_mods = app.mod_list.iter().filter(|m| m.enabled).count();
+            if app.local_server_cfg.use_active_mods && enabled_mods > 0 {
+                let mg_r = rect(x + 16., cy, box_w - 32., 30.);
+                let (mbg, mbr, mtxt, mfg) = if issue_count == 0 {
+                    (
+                        Color32::from_rgb(0x11, 0x2A, 0x22),
+                        Color32::from_rgb(0x00, 0xB0, 0x70),
+                        format!("Mod Pre-Check OK · {enabled_mods} active mod(s) will load in exact order"),
+                        Color32::from_rgb(0x88, 0xFF, 0xCC),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(0x46, 0x2E, 0x0A),
+                        Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                        format!("Mod Pre-Check: {issue_count} dependency/order/conflict issue(s) found"),
+                        Color32::from_rgb(0xFF, 0xD6, 0x85),
+                    )
+                };
+                ui.painter().rect_filled(mg_r, 0., mbg);
+                border(ui, mg_r, mbr);
+                text(ui, mg_r.left() + 10., mg_r.center().y, mtxt, 12.5, mfg);
+                if button(ui, rect(mg_r.right() - 128., mg_r.top() + 3., 120., 24.), "Open Mod Graph", false) {
+                    open_mod_graph = true;
+                }
+                cy += 38.;
+            }
+
+            if let Some((msg, is_err)) = &app.local_server_notice {
+                let nr = rect(x + 16., cy, box_w - 32., 26.);
+                ui.painter().rect_filled(
+                    nr,
+                    0.,
+                    if *is_err {
+                        Color32::from_rgb(0x42, 0x10, 0x10)
+                    } else {
+                        Color32::from_rgb(0x11, 0x3A, 0x29)
+                    },
+                );
+                border(
+                    ui,
+                    nr,
+                    if *is_err {
+                        RED_HOVER
+                    } else {
+                        Color32::from_rgb(0x00, 0xD0, 0x84)
+                    },
+                );
+                text(
+                    ui,
+                    nr.left() + 10.,
+                    nr.center().y,
+                    msg,
+                    12.,
+                    if *is_err {
+                        Color32::from_rgb(0xFF, 0x9E, 0x9E)
+                    } else {
+                        Color32::from_rgb(0x88, 0xFF, 0xCC)
+                    },
+                );
+                cy += 34.;
+            }
+
+            let body_r = rect(x + 16., cy, box_w - 32., r.bottom() - cy - 58.);
+            ui.painter().rect_filled(body_r, 0., Color32::from_gray(12));
+            border(ui, body_r, LINE);
+            let mut child = ui.child_ui_with_id_source(
+                body_r.shrink(14.),
+                egui::Layout::top_down(egui::Align::Min),
+                "ls-settings-body",
+            );
+            egui::ScrollArea::vertical()
+                .id_source("ls-settings-scroll")
+                .auto_shrink([false, false])
+                .show(&mut child, |ui| {
+                    let c = &mut app.local_server_cfg;
+                    let enabled = !is_running;
+                    ui.add_enabled_ui(enabled, |ui| {
+                        egui::Grid::new("ls-settings-grid")
+                            .num_columns(2)
+                            .spacing([24., 10.])
+                            .show(ui, |ui| {
+                                ui.label("Mission / Map:");
+                                if app.local_server_missions.is_empty() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut c.mission)
+                                            .desired_width(280.),
+                                    );
+                                } else {
+                                    let current_label = app
+                                        .local_server_missions
+                                        .iter()
+                                        .find(|m| m.folder == c.mission)
+                                        .map(|m| m.label.as_str())
+                                        .unwrap_or(&c.mission);
+                                    egui::ComboBox::from_id_source("ls-mission-combo")
+                                        .width(280.)
+                                        .selected_text(current_label)
+                                        .show_ui(ui, |ui| {
+                                            for m in &app.local_server_missions {
+                                                ui.selectable_value(
+                                                    &mut c.mission,
+                                                    m.folder.clone(),
+                                                    &m.label,
+                                                );
+                                            }
+                                        });
+                                }
+                                ui.end_row();
+
+                                ui.label("Server Name:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut c.hostname).desired_width(280.),
+                                );
+                                ui.end_row();
+
+                                ui.label("Game Port (Query auto):");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut c.port)
+                                            .clamp_range(1024..=65530),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "query :{}",
+                                            c.query_port()
+                                        ))
+                                        .color(MUTED)
+                                        .size(12.),
+                                    );
+                                });
+                                ui.end_row();
+
+                                ui.label("Max Players:");
+                                ui.add(egui::Slider::new(&mut c.max_players, 1..=10));
+                                ui.end_row();
+
+                                ui.label("Starting Time:");
+                                let mut tidx = c.time_preset.index();
+                                egui::ComboBox::from_id_source("ls-time-combo")
+                                    .width(220.)
+                                    .selected_text(
+                                        ["Daytime (10:00)", "Dawn (06:00)", "Night (23:00)", "System Time"][tidx],
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for (i, lbl) in [
+                                            "Daytime (10:00)",
+                                            "Dawn (06:00)",
+                                            "Night (23:00)",
+                                            "System Time",
+                                        ]
+                                        .iter()
+                                        .enumerate()
+                                        {
+                                            ui.selectable_value(&mut tidx, i, *lbl);
+                                        }
+                                    });
+                                c.time_preset = crate::local_server::TimePreset::from_index(tidx);
+                                ui.end_row();
+
+                                ui.label("Time Acceleration:");
+                                ui.add(egui::Slider::new(&mut c.time_accel, 1..=24).suffix("x"));
+                                ui.end_row();
+                            });
+
+                        ui.add_space(10.);
+                        ui.checkbox(
+                            &mut c.use_active_mods,
+                            format!("Load active Mods selection ({enabled_mods} enabled) in exact order"),
+                        );
+                        ui.checkbox(
+                            &mut c.first_person_only,
+                            "First-person only (disable 3rd-person camera)",
+                        );
+                        ui.checkbox(
+                            &mut c.disable_battleye,
+                            "Disable BattlEye for local testing (recommended for offline practice)",
+                        );
+                        ui.checkbox(
+                            &mut c.auto_join,
+                            "Automatically join 127.0.0.1 when server finishes booting",
+                        );
+                    });
+
+                    ui.add_space(10.);
+                    ui.label(
+                        egui::RichText::new(
+                            "Runs strictly inside %LOCALAPPDATA%\\dayz-launcher-rs\\local-server-v1. Never modifies your Steam DayZServer files or public server preset.",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
+                });
+
+            // Bottom action bar
+            let by = r.bottom() - 46.;
+            if is_running {
+                if button(ui, rect(x + 16., by, 120., 34.), "Stop Server", true) {
+                    stop = true;
+                }
+                if button(
+                    ui,
+                    rect(x + 144., by, 146., 34.),
+                    if is_ready {
+                        "Join Local Server"
+                    } else {
+                        "Join Now…"
+                    },
+                    is_ready,
+                ) {
+                    join = true;
+                }
+            } else if srv_found {
+                if button(
+                    ui,
+                    rect(x + 16., by, 178., 34.),
+                    if app.local_server_cfg.auto_join {
+                        "Start & Join Server"
+                    } else {
+                        "Start Local Server"
+                    },
+                    true,
+                ) {
+                    start = true;
+                }
+            } else {
+                let dr = rect(x + 16., by, 178., 34.);
+                ui.painter().rect_filled(dr, 0., Color32::from_gray(30));
+                border(ui, dr, LINE);
+                ui.painter().display_text(
+                    dr.center(),
+                    Align2::CENTER_CENTER,
+                    "Start Local Server",
+                    FontId::proportional(13.5),
+                    MUTED,
+                );
+            }
+
+            let mut rx = if is_running { x + 298. } else { x + 202. };
+            if button(ui, rect(rx, by, 114., 34.), "Analyze Logs", false) {
+                analyze_logs = true;
+            }
+            rx += 122.;
+            if button(ui, rect(rx, by, 118., 34.), "Open Sandbox", false) {
+                open_sandbox = true;
+            }
+            rx += 126.;
+            if !is_running {
+                let r_lbl = if app.local_server_reset_confirm {
+                    "Confirm Reset"
+                } else {
+                    "Reset World"
+                };
+                if button(
+                    ui,
+                    rect(rx, by, 110., 34.),
+                    r_lbl,
+                    app.local_server_reset_confirm,
+                ) {
+                    if app.local_server_reset_confirm {
+                        reset_sandbox = true;
+                    } else {
+                        app.local_server_reset_confirm = true;
+                    }
+                }
+            }
+            if button(ui, rect(r.right() - 96., by, 80., 34.), "Close", false)
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                close = true;
+            }
+        });
+
+    if open_mod_graph {
+        app.local_server_open = false;
+        app.page = Page::Mods;
+        app.mod_graph_open = true;
+    }
+    if start {
+        app.local_server_reset_confirm = false;
+        app.start_local_server();
+    }
+    if stop {
+        app.stop_local_server(false);
+    }
+    if join {
+        app.join_local_server();
+    }
+    if analyze_logs {
+        app.analyze_local_server_logs(None);
+    }
+    if open_sandbox {
+        if let Some(dir) = crate::local_server::sandbox_root() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+        }
+    }
+    if reset_sandbox {
+        app.local_server_reset_confirm = false;
+        if let Some(dir) = crate::local_server::sandbox_root() {
+            match crate::local_server::reset_sandbox(&dir) {
+                Ok(()) => {
+                    app.local_server_notice = Some((
+                        "Sandbox world & logs reset (settings kept).".into(),
+                        false,
+                    ));
+                }
+                Err(e) => app.local_server_notice = Some((e.to_string(), true)),
+            }
+        }
+    }
+    if close {
+        app.local_server_open = false;
+        app.local_server_reset_confirm = false;
     }
 }
 

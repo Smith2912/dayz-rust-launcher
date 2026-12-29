@@ -11,6 +11,7 @@ mod diagnostics;
 mod executor;
 mod gui;
 mod instance;
+mod local_server;
 mod locator;
 mod integrity;
 mod mod_graph;

@@ -102,6 +102,6 @@ Step-by-step milestone releases gated by zero compiler/clippy warnings, zero new
 - Compact Pro server table density (`30px` rows) and optional accent themes (`DayZ Red`, `Tactical Olive`, `Frostline Cyan`, `Amber Night`).
 - **Verified gates:** 127/127 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,513 Community rows at `266.7 µs` filter+sort / `158.3 µs` smart+tag / `7 ns` cached hit, `installed_theme` passed, EXE `12,750,848` B (`0.9.0`).
 
-### v1.0.0 — Local Test Server / Offline Practice Mode & Final 1.0 Release
-- One-click local `DayZServer_x64.exe` / offline practice mode using the active mod preset, wired into Mod Graph and Crash Analyzer.
-- Final end-to-end live verification and benchmark pass.
+### v1.0.0 — Local Test Server / Offline Practice Mode & Final 1.0 Release *(Shipped in `v1.0.0`)*
+- One-click isolated `DayZServer_x64.exe` / offline practice mode (`src/local_server.rs`) using the active mod preset, multi-library discovery (`src/locator.rs`), Mod Graph pre-check, loopback A2S readiness probe + optional auto-join, and server `.RPT` crash analysis (`src/diagnostics.rs`).
+- **Verified gates:** 133/133 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,513 Community rows at `287.1 µs` filter+sort / `189.7 µs` smart+tag / `11 ns` cached hit, `installed_theme` passed, EXE `12,888,064` B (`1.0.0`).
