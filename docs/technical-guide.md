@@ -233,6 +233,24 @@ Built on top of `v0.6.0` with zero new crate dependencies and zero `cargo clippy
 
 `installed_theme` passed in `0.03 s`.
 
+### v0.8.0 Server Organization, Comparison & Playtime / Mod Updates
+
+Built on top of `v0.7.0` with zero new crate dependencies and zero `cargo clippy --all-targets -- -D warnings` lints (`dayz-launcher-rs.exe` is `12,472,832` B, +134 KB vs `v0.7.0`; **121 passed, 0 failed, 18 ignored**).
+
+- **Collections, wipe countdowns & local playtime (`src/gui/intel.rs`, `src/gui/browser.rs`, `src/gui.rs`, `src/gui/servers_page.rs`):** Backward-compatible `#[serde(default)]` fields on `server-intel-v1.json` store per-server `collections`, `wipes`, and `stats` (`total_secs`, `sessions`, `last_played_unix`, `crashes`), preserved during population pruning. Adds `active_collection` to `CacheKey`, `group:` / `col:` / `played` search tokens, Favorites bottom-strip collection pills, and automatic session timing from `GameSeen` to `Exited`.
+- **Side-by-side server compare (`src/gui/compare.rs`, `src/gui/review.rs`, `src/gui/servers_page.rs`):** Exposes `previous_snapshot` via `pub(in crate::gui)` and compares pinned pairs across metadata plus shared, unique, and missing Workshop IDs.
+- **1-click Rejoin on crash (`src/gui/pages.rs`):** Adds **Rejoin Server** to the diagnostic modal when `last_launched_server` is set and DayZ is idle.
+- **Workshop Updates feed & Update All (`src/gui/downloads.rs`, `src/gui/mods_page.rs`, `src/gui.rs`):** Adds `outdated_ids()`, `format_relative_age()`, local `item_install_info` timestamp refresh, toolbar **Updates** button (amber dot + count when updates exist), **More → Recent Workshop Updates...**, and modal with **Update All (N)**.
+
+#### Local browser benchmark (`v0.8.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 290 | `549.9 µs` | `7.828 µs` (86 hits) | `2.173 µs` (16 hits) | `7 ns` | `111 ns` |
+| Community | 9,513 | `11.551 ms` | `299.7 µs` (3,338 hits) | `165.5 µs` (2,273 hits) | `7 ns` | `811 ns` |
+
+`installed_theme` passed in `0.02 s`.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

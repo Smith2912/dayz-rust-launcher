@@ -7,7 +7,9 @@ pub(super) mod join;
 mod metadata;
 mod overflow;
 mod sources;
-pub(super) use sources::{cached_card, discovery, local, remember, set_source, source, ServerCard};
+pub(super) use sources::{
+    cached_card, discovery, local, previous_snapshot, remember, set_source, source, ServerCard,
+};
 #[derive(Clone, Debug)]
 pub(super) struct Required {
     pub name: String,

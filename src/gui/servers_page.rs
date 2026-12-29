@@ -175,6 +175,8 @@ fn row(
     probe_result: Option<&super::telemetry::PingProbeResult>,
     probing: bool,
     probe_request: &mut Option<ServerRow>,
+    in_compare: bool,
+    compare_toggle: &mut Option<ServerRow>,
     buf: &mut String,
 ) -> (bool, bool) {
     use std::fmt::Write;
@@ -323,7 +325,7 @@ fn row(
     }
     let join = hovered && button(ui, rect(end - 170., c - 14., 117., 28.), "JOIN", true);
     if selected {
-        let (detail, _) = ui.allocate_exact_size(vec2(r.width(), 288.), Sense::hover());
+        let (detail, _) = ui.allocate_exact_size(vec2(r.width(), 316.), Sense::hover());
         panel(
             ui,
             rect(
@@ -334,7 +336,7 @@ fn row(
             ),
             Color32::from_gray(51),
         );
-        let intel_box = rect(700., detail.top() + 20., (end - 705.).max(220.), 258.);
+        let intel_box = rect(700., detail.top() + 20., (end - 705.).max(220.), 286.);
         panel(ui, intel_box, Color32::from_gray(26));
         border(ui, intel_box, LINE);
         draw_intel_card(
@@ -352,6 +354,45 @@ fn row(
             probing,
             probe_request,
         );
+        let cmp_r = rect(247., detail.top() + 54., 112., 26.);
+        let cmp_resp = hit(ui, cmp_r, ("compare-toggle", i));
+        ui.painter().rect_filled(
+            cmp_r,
+            0.,
+            if in_compare {
+                Color32::from_rgb(0x11, 0x3A, 0x29)
+            } else if cmp_resp.hovered() {
+                Color32::from_gray(42)
+            } else {
+                Color32::from_gray(24)
+            },
+        );
+        border(
+            ui,
+            cmp_r,
+            if in_compare {
+                Color32::from_rgb(0x00, 0xD0, 0x84)
+            } else {
+                LINE
+            },
+        );
+        ui.painter().display_text(
+            cmp_r.center() - vec2(0., 0.5),
+            Align2::CENTER_CENTER,
+            if in_compare { "In Compare ✓" } else { "Compare" },
+            FontId::proportional(12.5),
+            if in_compare {
+                Color32::from_rgb(0x88, 0xFF, 0xCC)
+            } else {
+                TEXT
+            },
+        );
+        if cmp_resp
+            .on_hover_text("Pin up to 2 servers to compare mods, ping, and playtime side by side")
+            .clicked()
+        {
+            *compare_toggle = Some(s.clone());
+        }
         let cached_card = card_cache
             .entry((s.ip.clone(), s.port))
             .or_insert_with(|| super::review::cached_card(s))
@@ -584,13 +625,75 @@ fn draw_intel_card(
         }
     }
 
+    let mut col_buf = key.map(|k| intel.collection(k).to_owned()).unwrap_or_default();
+    if input(
+        ui,
+        rect(bx + 10., by + 157., 136., 26.),
+        &mut col_buf,
+        "Collection…",
+        ("server-col", i),
+    )
+    .changed()
+    {
+        if let Some(k) = key {
+            intel.set_collection(k, col_buf);
+            *note_changed = true;
+        }
+    }
+    let mut wipe_buf = key.map(|k| intel.wipe(k).to_owned()).unwrap_or_default();
+    if input(
+        ui,
+        rect(bx + 152., by + 157., 156., 26.),
+        &mut wipe_buf,
+        "Wipe YYYY-MM-DD",
+        ("server-wipe", i),
+    )
+    .changed()
+    {
+        if let Some(k) = key {
+            intel.set_wipe(k, wipe_buf);
+            *note_changed = true;
+        }
+    }
+    if bw >= 360. {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut badges = Vec::new();
+        if let Some(st) = key.and_then(|k| intel.stats(k)) {
+            badges.push(format!(
+                "Played {} ({})",
+                super::intel::format_playtime(st.total_secs),
+                st.sessions
+            ));
+        }
+        if let Some(k) = key {
+            let wb = super::intel::format_wipe_badge(intel.wipe(k), now_unix);
+            if !wb.is_empty() {
+                badges.push(wb);
+            }
+        }
+        if !badges.is_empty() {
+            ui.painter()
+                .with_clip_rect(rect(bx + 314., by + 157., (bw - 324.).max(20.), 26.))
+                .display_text(
+                    pos2(bx + bw - 10., by + 170.),
+                    Align2::RIGHT_CENTER,
+                    badges.join(" · "),
+                    FontId::proportional(11.5),
+                    Color32::from_rgb(0x88, 0xFF, 0xCC),
+                );
+        }
+    }
+
     let watching_this = watcher.is_watching(s);
     let btn_label = if watching_this {
         "Stop watching"
     } else {
         "Watch for open slot"
     };
-    if button(ui, rect(bx + 10., by + 162., 154., 28.), btn_label, watching_this) {
+    if button(ui, rect(bx + 10., by + 193., 154., 28.), btn_label, watching_this) {
         *watch_action = Some((s.clone(), !watching_this));
     }
     let mut auto = if watching_this {
@@ -602,7 +705,7 @@ fn draw_intel_card(
         check(
             ui,
             bx + 174.,
-            by + 176.,
+            by + 207.,
             "Auto-Join when open",
             &mut auto,
             ("watch-auto", i),
@@ -611,7 +714,7 @@ fn draw_intel_card(
         check(
             ui,
             bx + 10.,
-            by + 204.,
+            by + 230.,
             "Auto-Join when open",
             &mut auto,
             ("watch-auto", i),
@@ -650,12 +753,12 @@ fn draw_intel_card(
                 MUTED,
             )
         };
-        text(ui, bx + 10., by + 206., status_line.0, 12., status_line.1);
+        text(ui, bx + 10., by + 231., status_line.0, 12., status_line.1);
     }
     let probe_btn_label = if probing { "Probing…" } else { "Ping test" };
     if button(
         ui,
-        rect(bx + 10., by + 224., 96., 26.),
+        rect(bx + 10., by + 249., 96., 26.),
         probe_btn_label,
         probing,
     ) && !probing
@@ -683,12 +786,12 @@ fn draw_intel_card(
     ui.painter()
         .with_clip_rect(rect(
             bx + 114.,
-            by + 224.,
+            by + 249.,
             (bw - 124. - bars_w).max(40.),
             26.,
         ))
         .display_text(
-            pos2(bx + 116., by + 237.),
+            pos2(bx + 116., by + 262.),
             Align2::LEFT_CENTER,
             &probe_txt,
             FontId::proportional(11.5),
@@ -697,7 +800,7 @@ fn draw_intel_card(
     if let Some(res) = probe_result.filter(|_| bw >= 420.) {
         let max_rtt = res.max_ms.max(100) as f32;
         let base_x = bx + bw - 10. - (5. * 8. - 2.);
-        let base_y = by + 246.;
+        let base_y = by + 271.;
         for (bi, sample) in res.samples_ms.iter().take(5).enumerate() {
             let x0 = base_x + bi as f32 * 8.;
             match sample {
@@ -2119,6 +2222,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let mut watch_action: Option<(ServerRow, bool)> = None;
     let mut open_url: Option<String> = None;
     let mut probe_request: Option<ServerRow> = None;
+    let mut compare_toggle: Option<ServerRow> = None;
     let visible = {
         let _ = app.browser.visible_cached_with(
             &app.servers,
@@ -2167,7 +2271,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 start
                     + i as f32 * ROW_H
                     + if expanded.is_some_and(|j| i > j) {
-                        288.
+                        316.
                     } else {
                         0.
                     }
@@ -2195,6 +2299,11 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 let pkey = (s.ip.clone(), s.port);
                 let probe_res = app.ping_probes.get(&pkey);
                 let is_probing = app.ping_probing.contains(&pkey);
+                let in_compare = app
+                    .compare_slots
+                    .iter()
+                    .flatten()
+                    .any(|e| e.row.ip == s.ip && e.row.port == s.port);
                 let (toggled, connect) = row(
                     ui,
                     s,
@@ -2213,6 +2322,8 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     probe_res,
                     is_probing,
                     &mut probe_request,
+                    in_compare,
+                    &mut compare_toggle,
                     &mut scratch,
                 );
                 if toggled {
@@ -2235,6 +2346,25 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     if let Some(url) = open_url {
         super::pages::steam_link(ui, app, &url);
+    }
+    if let Some(target) = compare_toggle {
+        if let Some(pos) = app
+            .compare_slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|e| e.row.ip == target.ip && e.row.port == target.port))
+        {
+            app.compare_slots[pos] = None;
+        } else {
+            let entry = super::compare::entry_for(target);
+            if app.compare_slots[0].is_none() {
+                app.compare_slots[0] = Some(entry);
+            } else {
+                app.compare_slots[1] = Some(entry);
+            }
+            if app.compare_slots[0].is_some() && app.compare_slots[1].is_some() {
+                app.compare_open = true;
+            }
+        }
     }
     if let Some(target) = probe_request {
         if !app.offline() {
@@ -2324,7 +2454,81 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
             _ => "",
         }
     };
-    text(ui, 247., bottom - 28., note, 14., MUTED);
+    let collections = if app.tab == ServerList::Favorites {
+        app.intel.all_collections()
+    } else {
+        Vec::new()
+    };
+    let cmp_count = app.compare_slots.iter().filter(|s| s.is_some()).count();
+    let strip_right = if cmp_count > 0 {
+        right - 318.
+    } else {
+        right - 174.
+    };
+    if !collections.is_empty() {
+        let mut px = 247.;
+        let py = bottom - 41.;
+        let draw_pill = |ui: &mut egui::Ui, x: &mut f32, label: &str, active: bool, id_key: String| -> bool {
+            let pw = (label.chars().count() as f32 * 6.8 + 18.).clamp(42., 140.);
+            if *x + pw > strip_right {
+                return false;
+            }
+            let pr = rect(*x, py, pw, 26.);
+            let resp = hit(ui, pr, ("col-pill", id_key));
+            ui.painter().rect_filled(
+                pr,
+                0.,
+                if active {
+                    RED
+                } else if resp.hovered() {
+                    Color32::from_gray(42)
+                } else {
+                    Color32::from_gray(22)
+                },
+            );
+            border(ui, pr, if active { RED_HOVER } else { LINE });
+            ui.painter().display_text(
+                pr.center() - vec2(0., 0.5),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(12.),
+                if active { WHITE } else { TEXT },
+            );
+            *x += pw + 6.;
+            resp.clicked()
+        };
+        if draw_pill(
+            ui,
+            &mut px,
+            "All",
+            app.browser.active_collection.is_none(),
+            "__all__".into(),
+        ) {
+            app.browser.active_collection = None;
+        }
+        for col in collections {
+            let active = app
+                .browser
+                .active_collection
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&col));
+            if draw_pill(ui, &mut px, &col, active, col.clone()) {
+                app.browser.active_collection = if active { None } else { Some(col) };
+            }
+        }
+    } else {
+        text(ui, 247., bottom - 28., note, 14., MUTED);
+    }
+    if cmp_count > 0
+        && button(
+            ui,
+            rect(right - 306., bottom - 46., 132., 35.),
+            &format!("Compare ({cmp_count}/2)"),
+            false,
+        )
+    {
+        app.compare_open = true;
+    }
     if button(
         ui,
         rect(right - 164., bottom - 46., 154., 35.),
@@ -2385,6 +2589,215 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         app.review.target = None;
         app.review.password.clear();
         app.review.confirm = false;
+    }
+    if app.compare_open {
+        compare_modal(ui.ctx(), app);
+    }
+}
+
+fn compare_modal(ctx: &egui::Context, app: &mut LauncherApp) {
+    let screen = ctx.screen_rect();
+    let mut close = false;
+    let mut swap = false;
+    let mut clear = false;
+    let mut join_row: Option<ServerRow> = None;
+
+    let installed: rustc_hash::FxHashSet<u64> = app
+        .mod_list
+        .iter()
+        .filter(|m| !m.path.starts_with("steam:"))
+        .filter_map(|m| m.steam_id)
+        .collect();
+    let a = app.compare_slots[0].clone();
+    let b = app.compare_slots[1].clone();
+    let diff = match (&a, &b) {
+        (Some(ea), Some(eb)) if ea.has_snapshot && eb.has_snapshot => Some(
+            super::compare::compute_compare(&ea.mod_ids, &eb.mod_ids, &installed),
+        ),
+        _ => None,
+    };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    egui::Area::new(egui::Id::new("server-compare-modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(0., 0.))
+        .show(ctx, |ui| {
+            ui.painter()
+                .rect_filled(screen, 0., Color32::from_rgba_unmultiplied(0, 0, 0, 170));
+            ui.interact(screen, egui::Id::new("compare-scrim"), Sense::click());
+            let w = (screen.width() - 120.).clamp(660., 920.);
+            let h = (screen.height() - 120.).clamp(400., 600.);
+            let r = Rect::from_center_size(screen.center(), vec2(w, h));
+            let x = r.left();
+            panel(ui, r, Color32::from_gray(18));
+            border(ui, r, LINE);
+            panel(ui, rect(x, r.top(), w, 46.), Color32::from_gray(28));
+            text(
+                ui,
+                x + 16.,
+                r.top() + 23.,
+                "Side-by-Side Server Compare",
+                16.,
+                WHITE,
+            );
+            if let Some(d) = &diff {
+                ui.painter().display_text(
+                    pos2(r.right() - 16., r.top() + 23.),
+                    Align2::RIGHT_CENTER,
+                    format!("{} shared mods", d.shared.len()),
+                    FontId::proportional(13.),
+                    Color32::from_rgb(0x88, 0xFF, 0xCC),
+                );
+            }
+
+            let col_w = (w - 42.) * 0.5;
+            let body_top = r.top() + 58.;
+            let body_h = h - 120.;
+            for (slot_idx, entry) in [a.as_ref(), b.as_ref()].into_iter().enumerate() {
+                let cx = x + 14. + slot_idx as f32 * (col_w + 14.);
+                let col_r = rect(cx, body_top, col_w, body_h);
+                panel(ui, col_r, Color32::from_gray(13));
+                border(ui, col_r, LINE);
+                let Some(ent) = entry else {
+                    ui.painter().display_text(
+                        col_r.center(),
+                        Align2::CENTER_CENTER,
+                        "Pin another server using Compare on an expanded row",
+                        FontId::proportional(13.),
+                        MUTED,
+                    );
+                    continue;
+                };
+                let srv = &ent.row;
+                let mut cy = col_r.top() + 20.;
+                ui.painter()
+                    .with_clip_rect(rect(cx + 12., cy - 12., col_w - 24., 24.))
+                    .display_text(
+                        pos2(cx + 12., cy),
+                        Align2::LEFT_CENTER,
+                        srv.display_name().unwrap_or(&srv.ip),
+                        FontId::proportional(15.),
+                        WHITE,
+                    );
+                cy += 26.;
+                let key = super::intel::key_for(srv);
+                let ping_str = srv
+                    .ping_ms
+                    .map_or("–".to_owned(), |p| format!("{p} ms"));
+                let players_str = format!(
+                    "{} / {}",
+                    srv.players.map_or("–".into(), |v| v.to_string()),
+                    srv.max_players.map_or("–".into(), |v| v.to_string())
+                );
+                let time_str = super::telemetry::sun_countdown(&srv.tags)
+                    .map_or("–".to_owned(), |s| s.short_label());
+                let played_str = key
+                    .and_then(|k| app.intel.stats(k))
+                    .map_or("None yet".to_owned(), |st| {
+                        format!(
+                            "{} ({} sessions)",
+                            super::intel::format_playtime(st.total_secs),
+                            st.sessions
+                        )
+                    });
+                let wipe_str = key
+                    .map(|k| super::intel::format_wipe_badge(app.intel.wipe(k), now_unix))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "–".to_owned());
+                let mod_summary = if !ent.has_snapshot {
+                    "Open Join Review once to cache mod list".to_owned()
+                } else if let Some(d) = &diff {
+                    let (unique, missing) = if slot_idx == 0 {
+                        (d.only_a.len(), d.missing_a.len())
+                    } else {
+                        (d.only_b.len(), d.missing_b.len())
+                    };
+                    format!(
+                        "{} total · {} shared · {unique} unique · {missing} missing",
+                        ent.mod_ids.len(),
+                        d.shared.len()
+                    )
+                } else {
+                    format!("{} cached mods", ent.mod_ids.len())
+                };
+                for (label, val) in [
+                    ("Map:", srv.map.clone()),
+                    ("Address:", format!("{}:{}", srv.ip, srv.port)),
+                    ("Players:", players_str),
+                    ("Ping:", ping_str),
+                    ("Time:", time_str),
+                    ("Played:", played_str),
+                    ("Wipe:", wipe_str),
+                    ("Mods:", mod_summary),
+                ] {
+                    text(ui, cx + 12., cy, label, 12.5, MUTED);
+                    ui.painter()
+                        .with_clip_rect(rect(cx + 82., cy - 11., col_w - 94., 22.))
+                        .display_text(
+                            pos2(cx + 84., cy),
+                            Align2::LEFT_CENTER,
+                            &val,
+                            FontId::proportional(12.5),
+                            TEXT,
+                        );
+                    cy += 24.;
+                }
+                if let Some(d) = &diff {
+                    let unique = if slot_idx == 0 { &d.only_a } else { &d.only_b };
+                    if !unique.is_empty() {
+                        cy += 6.;
+                        text(ui, cx + 12., cy, "Unique mod IDs:", 12., RED_HOVER);
+                        cy += 18.;
+                        let list = unique
+                            .iter()
+                            .take(10)
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        text(ui, cx + 12., cy, list, 11.5, MUTED);
+                    }
+                }
+                let btn_label = if slot_idx == 0 { "Join A" } else { "Join B" };
+                if button(
+                    ui,
+                    rect(cx + 12., col_r.bottom() - 42., 116., 30.),
+                    btn_label,
+                    true,
+                ) {
+                    join_row = Some(srv.clone());
+                }
+            }
+
+            let by = r.bottom() - 48.;
+            if button(ui, rect(x + 14., by, 96., 34.), "Swap", false) {
+                swap = true;
+            }
+            if button(ui, rect(x + 120., by, 96., 34.), "Clear", false) {
+                clear = true;
+            }
+            if button(ui, rect(r.right() - 108., by, 94., 34.), "Close", false)
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                close = true;
+            }
+        });
+
+    if swap {
+        app.compare_slots.swap(0, 1);
+    }
+    if clear {
+        app.compare_slots = [None, None];
+        app.compare_open = false;
+    }
+    if close {
+        app.compare_open = false;
+    }
+    if let Some(srv) = join_row {
+        app.compare_open = false;
+        app.begin_join(srv);
     }
 }
 

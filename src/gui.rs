@@ -4,6 +4,7 @@ mod a2s_engine;
 mod art;
 mod browser;
 mod catalog;
+mod compare;
 mod desktop;
 mod downloads;
 mod friends;
@@ -217,6 +218,12 @@ pub struct LauncherApp {
     pub(super) watch_auto_join: bool,
     pub(super) ping_probes: rustc_hash::FxHashMap<(String, u32), telemetry::PingProbeResult>,
     pub(super) ping_probing: rustc_hash::FxHashSet<(String, u32)>,
+    pub(super) last_launched_server: Option<ServerRow>,
+    active_session_start: Option<(intel::ServerKey, std::time::Instant)>,
+    pub(super) compare_slots: [Option<compare::CompareEntry>; 2],
+    pub(super) compare_open: bool,
+    pub(super) updates_modal_open: bool,
+    pub(super) mod_timestamps: rustc_hash::FxHashMap<u64, u32>,
     pending_uri: Option<crate::protocol::ConnectUri>,
     session_be_events: Vec<(crate::executor::BattlEyeStatusCode, Option<String>)>,
     pub(super) diagnosis: Option<crate::diagnostics::Diagnosis>,
@@ -493,6 +500,12 @@ impl LauncherApp {
             watch_auto_join: false,
             ping_probes: rustc_hash::FxHashMap::default(),
             ping_probing: rustc_hash::FxHashSet::default(),
+            last_launched_server: None,
+            active_session_start: None,
+            compare_slots: [None, None],
+            compare_open: false,
+            updates_modal_open: false,
+            mod_timestamps: rustc_hash::FxHashMap::default(),
             pending_uri: (!offline).then(|| cmd.connect_uri.clone()).flatten(),
             session_be_events: Vec::new(),
             diagnosis: None,
@@ -690,6 +703,23 @@ impl LauncherApp {
         self.log.push(s.into());
         if self.log.len() > 500 {
             self.log.drain(..100);
+        }
+    }
+
+    pub(super) fn refresh_mod_timestamps(&mut self) {
+        let Some(client) = self.steam.client.as_ref() else {
+            return;
+        };
+        let ugc = client.ugc();
+        self.mod_timestamps.clear();
+        for m in &self.mod_list {
+            if let Some(id) = m.steam_id {
+                if let Some(info) = ugc.item_install_info(steamworks::PublishedFileId(id)) {
+                    if info.timestamp > 0 {
+                        self.mod_timestamps.insert(id, info.timestamp);
+                    }
+                }
+            }
         }
     }
 }
@@ -1915,6 +1945,9 @@ impl LauncherApp {
                                 self.push_log(format!("Cannot record last load order: {e}"));
                             }
                         }
+                        self.last_launched_server = Some(row.clone());
+                        self.active_session_start =
+                            intel::key_for(&row).map(|k| (k, std::time::Instant::now()));
                         self.session.remember(row);
                         self.save_session();
                     }
@@ -1937,6 +1970,15 @@ impl LauncherApp {
                     self.pending_join = None;
                     self.be_status = "ready".into();
                     let has_be_err = self.session_be_events.iter().any(|(s, _)| s.is_error());
+                    if let Some((key, started)) = self.active_session_start.take() {
+                        self.intel.record_session(
+                            key,
+                            started.elapsed().as_secs(),
+                            code != Some(0) || has_be_err,
+                        );
+                        self.intel
+                            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
+                    }
                     if !self.offline() && (code != Some(0) || has_be_err) {
                         self.run_diagnostics(code, true);
                     } else {

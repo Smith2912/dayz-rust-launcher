@@ -138,6 +138,7 @@ struct CacheKey {
     choices: [usize; 4],
     order: usize,
     reverse: bool,
+    active_collection: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +179,7 @@ fn parse_cmp(raw: &str, default_max: bool) -> Option<Cmp> {
 struct ParsedQuery {
     map_terms: Vec<memmem::Finder<'static>>,
     note_terms: Vec<memmem::Finder<'static>>,
+    group_terms: Vec<memmem::Finder<'static>>,
     free_terms: Vec<(Vec<u8>, memmem::Finder<'static>, bool)>,
     ping_cmp: Option<Cmp>,
     players_cmp: Option<Cmp>,
@@ -192,6 +194,7 @@ struct ParsedQuery {
     friend: bool,
     fav: bool,
     noted: bool,
+    played: bool,
 }
 
 impl ParsedQuery {
@@ -199,6 +202,7 @@ impl ParsedQuery {
         let mut q = Self {
             map_terms: Vec::new(),
             note_terms: Vec::new(),
+            group_terms: Vec::new(),
             free_terms: Vec::new(),
             ping_cmp: None,
             players_cmp: None,
@@ -213,6 +217,7 @@ impl ParsedQuery {
             friend: false,
             fav: false,
             noted: false,
+            played: false,
         };
         for raw_tok in raw.split_whitespace() {
             let tok = raw_tok.to_lowercase();
@@ -226,6 +231,16 @@ impl ParsedQuery {
             if let Some(v) = tok.strip_prefix("note:") {
                 if !v.is_empty() {
                     q.note_terms
+                        .push(memmem::Finder::new(v.as_bytes()).into_owned());
+                }
+                continue;
+            }
+            if let Some(v) = tok
+                .strip_prefix("group:")
+                .or_else(|| tok.strip_prefix("col:"))
+            {
+                if !v.is_empty() {
+                    q.group_terms
                         .push(memmem::Finder::new(v.as_bytes()).into_owned());
                 }
                 continue;
@@ -258,6 +273,7 @@ impl ParsedQuery {
                 "friend" | "friends" => q.friend = true,
                 "fav" | "favorite" | "favorites" => q.fav = true,
                 "noted" | "notes" => q.noted = true,
+                "played" => q.played = true,
                 _ => {
                     let bytes = tok.into_bytes();
                     let finder = memmem::Finder::new(&bytes).into_owned();
@@ -346,6 +362,7 @@ pub(super) struct Browser {
     pub favorites: Vec<ServerRow>,
     pub fav_set: FxHashSet<(u32, u16)>,
     pub card_cache: rustc_hash::FxHashMap<(String, u32), Option<super::review::ServerCard>>,
+    pub active_collection: Option<String>,
     pub data_rev: u64,
     cache_key: CacheKey,
     cached_visible: Vec<usize>,
@@ -832,6 +849,9 @@ impl Browser {
     ) -> &[usize] {
         let friends_rev = ctx.friends.map_or(0, |f| f.rev);
         let notes_rev = ctx.intel.map_or(0, |i| i.notes_rev);
+        let active_col = (tab == ServerList::Favorites)
+            .then_some(self.active_collection.as_deref())
+            .flatten();
         let key_matches = self.cache_key.rev == self.data_rev
             && self.cache_key.friends_rev == friends_rev
             && self.cache_key.notes_rev == notes_rev
@@ -842,12 +862,13 @@ impl Browser {
             && self.cache_key.flags == self.flags
             && self.cache_key.choices == self.choices
             && self.cache_key.search == search
-            && self.cache_key.criteria == self.criteria;
+            && self.cache_key.criteria == self.criteria
+            && self.cache_key.active_collection.as_deref() == active_col;
         if key_matches {
             return &self.cached_visible;
         }
         let start = std::time::Instant::now();
-        let next = self.visible_with(rows, search, ctx);
+        let next = self.visible_with_collection(rows, search, ctx, active_col);
         crate::perf::FILTER_US.store(
             start.elapsed().as_micros().min(u64::MAX as u128) as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -865,6 +886,7 @@ impl Browser {
             choices: self.choices,
             order: self.order,
             reverse: self.reverse,
+            active_collection: active_col.map(str::to_owned),
         };
         &self.cached_visible
     }
@@ -882,12 +904,24 @@ impl Browser {
         self.visible_with(rows, search, SearchContext::default())
     }
 
+    #[cfg(test)]
     pub fn visible_with(
         &self,
         rows: &[ServerRow],
         search: &str,
         ctx: SearchContext<'_>,
     ) -> Vec<usize> {
+        self.visible_with_collection(rows, search, ctx, None)
+    }
+
+    fn visible_with_collection(
+        &self,
+        rows: &[ServerRow],
+        search: &str,
+        ctx: SearchContext<'_>,
+        active_collection: Option<&str>,
+    ) -> Vec<usize> {
+        let active_col_lower = active_collection.map(str::to_lowercase);
         let q_trim = search.trim();
         let c_name = self.criteria[0].trim();
         let c_ip = self.criteria[1].trim();
@@ -899,6 +933,7 @@ impl Browser {
             && c_ip.is_empty()
             && c_map.is_empty()
             && c_ping.is_empty()
+            && active_col_lower.is_none()
             && self.choices == [0; 4]
             && self.flags == [false; 3]
         {
@@ -921,6 +956,14 @@ impl Browser {
 
         let mut indices = Vec::with_capacity(rows.len());
         for (i, s) in rows.iter().enumerate() {
+            if let Some(ref want_col) = active_col_lower {
+                let got = ctx
+                    .intel
+                    .and_then(|intel| super::intel::key_for(s).and_then(|k| intel.collection_lower(k)));
+                if got != Some(want_col.as_str()) {
+                    continue;
+                }
+            }
             if let Some(max) = ping_limit {
                 if !s.ping_ms.is_some_and(|v| v <= max) {
                     continue;
@@ -1032,6 +1075,24 @@ impl Browser {
                 };
                 if q.noted && note_lower.is_none() {
                     continue;
+                }
+                if q.played
+                    && !ctx
+                        .intel
+                        .is_some_and(|intel| super::intel::key_for(s).and_then(|k| intel.stats(k)).is_some())
+                {
+                    continue;
+                }
+                if !q.group_terms.is_empty() {
+                    let Some(col) = ctx.intel.and_then(|intel| {
+                        super::intel::key_for(s).and_then(|k| intel.collection_lower(k))
+                    }) else {
+                        continue;
+                    };
+                    let cb = col.as_bytes();
+                    if !q.group_terms.iter().all(|f| f.find(cb).is_some()) {
+                        continue;
+                    }
                 }
                 if !q.map_terms.is_empty() {
                     let map_ok = if s.indexed {
@@ -1354,5 +1415,16 @@ mod tests {
         assert_eq!(b.visible_with(&rows, "chrns", ctx), vec![2]);
         assert!(b.visible_with(&rows, "xyz", ctx).is_empty());
         assert_eq!(b.visible_with(&rows, "friday", ctx), vec![0]);
+
+        let k0 = super::super::intel::key_for(&rows[0]).unwrap();
+        intel.set_collection(k0, "PvP Squad".into());
+        intel.record_session(k0, 120, false);
+        let ctx2 = SearchContext {
+            friends: Some(&radar),
+            intel: Some(&intel),
+        };
+        assert_eq!(b.visible_with(&rows, "group:pvp played", ctx2), vec![0]);
+        assert_eq!(b.visible_with(&rows, "col:squad", ctx2), vec![0]);
+        assert!(b.visible_with(&rows, "group:rp", ctx2).is_empty());
     }
 }

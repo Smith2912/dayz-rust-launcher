@@ -261,6 +261,7 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
         let mut close = false;
         let mut repair_id = None;
         let mut open_dir = None;
+        let mut rejoin_server = None;
         egui::Area::new(egui::Id::new("diagnostic-modal"))
             .fixed_pos(pos2(0., 0.))
             .movable(false)
@@ -358,26 +359,40 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
                 let by = r.bottom() - 48.;
                 let mut bx = x + 16.;
                 if let Some(id) = diag.culprit_mod.as_ref().and_then(|m| m.steam_id) {
-                    if button(ui, rect(bx, by, 178., 34.), "Verify & Repair Mod", true) {
+                    if button(ui, rect(bx, by, 162., 34.), "Verify & Repair Mod", true) {
                         repair_id = Some(id);
                     }
-                    bx += 188.;
+                    bx += 170.;
+                }
+                if !app.running {
+                    if let Some(srv) = app.last_launched_server.clone() {
+                        if button(ui, rect(bx, by, 118., 34.), "Rejoin Server", repair_id.is_none()) {
+                            rejoin_server = Some(srv);
+                        }
+                        bx += 126.;
+                    }
                 }
                 if let Some(dir) = diag.logs_dir.clone() {
-                    if button(ui, rect(bx, by, 142., 34.), "Open Crash Logs", false) {
+                    if button(ui, rect(bx, by, 100., 34.), "Open Logs", false) {
                         open_dir = Some(dir);
                     }
-                    bx += 152.;
+                    bx += 108.;
                 }
-                if button(ui, rect(bx, by, 126., 34.), "Copy Summary", false) {
+                if button(ui, rect(bx, by, 86., 34.), "Copy", false) {
                     ui.ctx().output_mut(|o| o.copied_text = diag.plain_summary());
                 }
-                if button(ui, rect(r.right() - 108., by, 92., 34.), "Dismiss", false)
+                if button(ui, rect(r.right() - 100., by, 86., 34.), "Dismiss", false)
                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     close = true;
                 }
             });
+        if let Some(srv) = rejoin_server {
+            app.diagnosis = None;
+            app.page = Page::Servers;
+            app.begin_join(srv);
+            return;
+        }
         if let Some(dir) = open_dir {
             let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
         }

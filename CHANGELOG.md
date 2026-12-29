@@ -2,6 +2,12 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
+## v0.8.0 — Server Organization, Comparison & Playtime / Mod Updates
+- **Favorite server collections, wipe countdowns & local playtime tracker:** Extended `server-intel-v1.json` (backward compatible via `#[serde(default)]`) with per-server collections (`group:` / `col:` tokens + clickable pills on **Favorites**), `YYYY-MM-DD` wipe-date countdown badges, and local playtime/session/crash tracking (`played` token) recorded automatically between `GameSeen` and `Exited`.
+- **Side-by-side server compare:** Pin up to 2 servers via **Compare** on expanded rows to inspect map, players, ping, time, playtime, wipe, shared mods, unique mod IDs, and missing mods with **Join A**, **Join B**, **Swap**, and **Clear**.
+- **1-click Rejoin after crash/kick:** Added **Rejoin Server** to the post-crash/kick diagnostic modal when a last-launched server is available.
+- **Recent Workshop mod updates feed & Update All:** Added **Updates** button on the **Mods** toolbar (and **More → Recent Workshop Updates...**) listing outdated mods at top with per-mod **Update** and **Update All (N)** plus recently updated Workshop timestamps.
+
 ## v0.7.0 — Pre-Join Intelligence & Network Telemetry
 - **Pre-join download size & Workshop drive free-space guard:** Queries cached Steam Workshop `file_size` metadata in batches for missing mods, shows per-mod sizes on Join Review rows, checks exact free bytes on the Workshop drive (`GetDiskFreeSpaceExW`), and displays green/amber/red space warnings (`< 1 GiB` margin = Low, `< total` = Insufficient).
 - **On-demand 5-packet A2S ping, jitter & packet-loss probe:** Click **Ping test** on any expanded server row to send 5 spaced `A2S_INFO` queries (handling challenge replies) and view `Stable`/`Moderate`/`Unstable`/`Unreachable` grades, average RTT, jitter, packet loss, and 5 mini latency bars.

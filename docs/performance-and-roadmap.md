@@ -87,12 +87,13 @@ Step-by-step milestone releases gated by zero compiler/clippy warnings, zero new
 - Real-world sunrise/sunset countdown from server in-game time and day/night acceleration.
 - **Verified gates:** 117/117 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,466 Community rows at `263.6 µs` filter+sort / `157.7 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,339,200` B (`0.7.0`).
 
-### v0.8.0 — Server Organization, Comparison & Playtime / Mod Updates
+### v0.8.0 — Server Organization, Comparison & Playtime / Mod Updates *(Shipped in `v0.8.0`)*
 - Custom favorite server collections/folders.
 - Side-by-side server compare (ping, shared vs extra mods, download GB).
 - 1-click Rejoin Same Server from the crash/kick analyzer.
 - Local per-server playtime, session, and wipe tracker.
 - Recent Workshop mod updates feed with 1-click Update All Outdated.
+- **Verified gates:** 121/121 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,513 Community rows at `299.7 µs` filter+sort / `165.5 µs` smart+tag / `7 ns` cached hit, `installed_theme` passed, EXE `12,472,832` B (`0.8.0`).
 
 ### v0.9.0 — DayZ Config & Keybind Manager + Visual Tweaker + Power-User UI
 - `Documents\DayZ` keybind, HUD, and video config snapshot backup & restore.

@@ -171,6 +171,17 @@ impl DownloadTracker {
         self.items.get(&id).map(|e| &e.info)
     }
 
+    pub fn outdated_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .items
+            .values()
+            .filter(|e| e.info.needs_update && !e.info.downloading && !e.info.pending)
+            .map(|e| e.info.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     #[inline]
     pub fn has_activity(&self) -> bool {
         self.active_count > 0 || self.queued_count > 0
@@ -259,6 +270,22 @@ pub fn format_eta(remaining: u64, bps: f64) -> Option<String> {
     }
 }
 
+pub fn format_relative_age(timestamp: u32, now_unix: u64) -> String {
+    if timestamp == 0 {
+        return "Unknown".to_owned();
+    }
+    let age = now_unix.saturating_sub(u64::from(timestamp));
+    if age < 60 {
+        "Updated just now".to_owned()
+    } else if age < 3600 {
+        format!("Updated {}m ago", age / 60)
+    } else if age < 86_400 {
+        format!("Updated {}h ago", age / 3600)
+    } else {
+        format!("Updated {}d ago", age / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +343,24 @@ mod tests {
             t0 + Duration::from_secs(2),
         );
         assert_eq!(tracker.get(100).unwrap().speed_bps, 0.0);
+    }
+
+    #[test]
+    fn outdated_ids_and_relative_age() {
+        let mut tracker = DownloadTracker::default();
+        let t0 = Instant::now();
+        tracker.apply_sample(300, false, false, true, None, t0);
+        tracker.apply_sample(100, false, false, true, None, t0);
+        tracker.apply_sample(200, true, false, true, Some((10, 100)), t0);
+        tracker.apply_sample(250, false, true, true, None, t0);
+        assert_eq!(tracker.outdated_ids(), vec![100, 300]);
+        assert_eq!(format_relative_age(0, 10_000), "Unknown");
+        assert_eq!(format_relative_age(9_970, 10_000), "Updated just now");
+        assert_eq!(format_relative_age(9_160, 10_000), "Updated 14m ago");
+        assert_eq!(format_relative_age(10_000, 10_000 + 3 * 3600), "Updated 3h ago");
+        assert_eq!(
+            format_relative_age(10_000, 10_000 + 5 * 86_400),
+            "Updated 5d ago"
+        );
     }
 }

@@ -804,9 +804,57 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
             app.cleaner_open = true;
             app.start_disk_cleaner_scan();
         }
+        if r.width() >= 870. {
+            let n_upd = app.downloads.update_count;
+            let upd_r = rect(x + 606., y + 6., 104., 28.);
+            let upd_label = if n_upd > 0 {
+                format!("Updates ({n_upd})")
+            } else {
+                "Updates".to_owned()
+            };
+            let upd_resp = hit(ui, upd_r, "updates-btn");
+            p.rect_filled(upd_r, 0., if upd_resp.hovered() { LINE } else { BLACK });
+            border(
+                ui,
+                upd_r,
+                if n_upd > 0 {
+                    Color32::from_rgb(0xE0, 0xA8, 0x2E)
+                } else {
+                    LINE
+                },
+            );
+            if n_upd > 0 {
+                p.circle_filled(
+                    pos2(upd_r.left() + 12., upd_r.center().y),
+                    3.5,
+                    Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                );
+            }
+            p.display_text(
+                pos2(
+                    if n_upd > 0 {
+                        upd_r.center().x + 5.
+                    } else {
+                        upd_r.center().x
+                    },
+                    upd_r.center().y - 0.5,
+                ),
+                Align2::CENTER_CENTER,
+                &upd_label,
+                FontId::proportional(13.),
+                WHITE,
+            );
+            if upd_resp
+                .on_hover_text("View outdated and recently updated Workshop mods")
+                .clicked()
+            {
+                app.updates_modal_open = true;
+                app.refresh_mod_timestamps();
+            }
+        }
     }
     if app.views.more {
-        let area = rect(x + 278., y + 40., 285., 266.);
+        let area = rect(x + 278., y + 40., 285., 302.);
         if let Some(idx) = menu_enabled(
             ui,
             "mods-menu",
@@ -819,6 +867,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 "Copy Pack Code (Discord)",
                 "Check Dependencies & Conflicts",
                 "Workshop Disk Cleaner...",
+                "Recent Workshop Updates...",
             ],
             &[],
         ) {
@@ -869,9 +918,13 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         app.trigger_mod_graph_scan();
                     }
                 }
-                _ => {
+                6 => {
                     app.cleaner_open = true;
                     app.start_disk_cleaner_scan();
+                }
+                _ => {
+                    app.updates_modal_open = true;
+                    app.refresh_mod_timestamps();
                 }
             }
             app.views.more = false;
@@ -1630,6 +1683,208 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     if app.cleaner_open {
         disk_cleaner_modal(ui.ctx(), app);
+    }
+    if app.updates_modal_open {
+        workshop_updates_modal(ui.ctx(), app);
+    }
+}
+
+fn workshop_updates_modal(ctx: &egui::Context, app: &mut LauncherApp) {
+    let screen = ctx.screen_rect();
+    let mut close = false;
+    let mut refresh = false;
+    let mut queue_ids: Vec<u64> = Vec::new();
+    let outdated = app.downloads.outdated_ids();
+    let outdated_set: rustc_hash::FxHashSet<u64> = outdated.iter().copied().collect();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut rows: Vec<(u64, String, bool, u32)> = Vec::new();
+    for m in &app.mod_list {
+        let Some(id) = m.steam_id else {
+            continue;
+        };
+        if m.path.starts_with("steam:") {
+            continue;
+        }
+        let is_out = outdated_set.contains(&id);
+        let ts = app.mod_timestamps.get(&id).copied().unwrap_or(0);
+        rows.push((id, m.display.clone(), is_out, ts));
+    }
+    rows.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+
+    egui::Area::new(egui::Id::new("workshop-updates-modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(0., 0.))
+        .show(ctx, |ui| {
+            ui.painter()
+                .rect_filled(screen, 0., Color32::from_rgba_unmultiplied(0, 0, 0, 170));
+            ui.interact(screen, egui::Id::new("updates-scrim"), Sense::click());
+            let w = (screen.width() - 160.).clamp(580., 860.);
+            let h = (screen.height() - 130.).clamp(380., 620.);
+            let r = Rect::from_center_size(screen.center(), vec2(w, h));
+            let x = r.left();
+            ui.painter().rect_filled(r, 0., Color32::from_gray(18));
+            border(ui, r, LINE);
+            ui.painter()
+                .rect_filled(rect(x, r.top(), w, 46.), 0., Color32::from_gray(28));
+            text(
+                ui,
+                x + 16.,
+                r.top() + 23.,
+                "Workshop Updates & Recently Updated Mods",
+                16.,
+                WHITE,
+            );
+            let hdr_stat = if outdated.is_empty() {
+                "All installed mods up to date".to_owned()
+            } else {
+                format!("{} update(s) available", outdated.len())
+            };
+            ui.painter().display_text(
+                pos2(r.right() - 16., r.top() + 23.),
+                Align2::RIGHT_CENTER,
+                &hdr_stat,
+                FontId::proportional(13.),
+                if outdated.is_empty() {
+                    Color32::from_rgb(0x00, 0xD0, 0x84)
+                } else {
+                    Color32::from_rgb(0xE0, 0xA8, 0x2E)
+                },
+            );
+
+            let list_r = rect(x + 14., r.top() + 58., w - 28., h - 120.);
+            ui.painter().rect_filled(list_r, 0., Color32::from_gray(12));
+            border(ui, list_r, LINE);
+            ui.allocate_ui_at_rect(list_r.shrink(4.), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_source("workshop-updates-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if rows.is_empty() {
+                            let (er, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 60.),
+                                Sense::hover(),
+                            );
+                            ui.painter().display_text(
+                                er.center(),
+                                Align2::CENTER_CENTER,
+                                "No installed Workshop mods found.",
+                                FontId::proportional(13.5),
+                                MUTED,
+                            );
+                        }
+                        for (id, name, is_out, ts) in &rows {
+                            let (row_r, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 34.),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                row_r,
+                                0.,
+                                if *is_out {
+                                    Color32::from_rgb(0x2A, 0x1E, 0x08)
+                                } else {
+                                    Color32::from_gray(16)
+                                },
+                            );
+                            ui.painter().hline(
+                                row_r.x_range(),
+                                row_r.bottom() - 1.,
+                                Stroke::new(1.0_f32, Color32::from_gray(30)),
+                            );
+                            ui.painter()
+                                .with_clip_rect(rect(
+                                    row_r.left() + 8.,
+                                    row_r.top(),
+                                    (row_r.width() - 290.).max(80.),
+                                    row_r.height(),
+                                ))
+                                .display_text(
+                                    pos2(row_r.left() + 10., row_r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    FontId::proportional(13.),
+                                    TEXT,
+                                );
+                            if *is_out {
+                                let pill = rect(row_r.right() - 180., row_r.center().y - 9., 68., 18.);
+                                ui.painter()
+                                    .rect_filled(pill, 3., Color32::from_rgb(0x52, 0x34, 0x0A));
+                                border(ui, pill, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+                                ui.painter().display_text(
+                                    pill.center() - vec2(0., 0.5),
+                                    Align2::CENTER_CENTER,
+                                    "Outdated",
+                                    FontId::proportional(10.5),
+                                    WHITE,
+                                );
+                                if button(
+                                    ui,
+                                    rect(row_r.right() - 102., row_r.center().y - 12., 92., 24.),
+                                    "Update",
+                                    true,
+                                ) {
+                                    queue_ids.push(*id);
+                                }
+                            } else {
+                                let age = super::downloads::format_relative_age(*ts, now_unix);
+                                ui.painter().display_text(
+                                    pos2(row_r.right() - 12., row_r.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    &age,
+                                    FontId::proportional(12.),
+                                    MUTED,
+                                );
+                            }
+                        }
+                    });
+            });
+
+            let by = r.bottom() - 48.;
+            if button(ui, rect(x + 14., by, 108., 34.), "Refresh", false) {
+                refresh = true;
+            }
+            if !outdated.is_empty()
+                && button(
+                    ui,
+                    rect(x + 132., by, 156., 34.),
+                    &format!("Update All ({})", outdated.len()),
+                    true,
+                )
+            {
+                queue_ids = outdated.clone();
+            }
+            if button(ui, rect(r.right() - 108., by, 94., 34.), "Close", false)
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                close = true;
+            }
+        });
+
+    if refresh {
+        app.refresh_mod_timestamps();
+    }
+    if !queue_ids.is_empty() && !app.offline() {
+        let mut ok_count = 0usize;
+        for id in queue_ids {
+            match app.steam.download(id) {
+                Ok(()) => ok_count += 1,
+                Err(e) => app.push_log(format!("Update queue failed for {id}: {e}")),
+            }
+        }
+        if ok_count > 0 {
+            app.push_log(format!("Queued {ok_count} Workshop mod update(s) in Steam."));
+        }
+    }
+    if close {
+        app.updates_modal_open = false;
     }
 }
 

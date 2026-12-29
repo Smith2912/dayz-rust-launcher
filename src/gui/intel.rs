@@ -18,10 +18,21 @@ const MAX_SAMPLES_PER_SERVER: usize = 48;
 const MIN_SAMPLE_GAP_MINS: u32 = 15;
 const MAX_TRACKED_SERVERS: usize = 2500;
 const MAX_NOTE_CHARS: usize = 512;
+const MAX_COLLECTION_CHARS: usize = 24;
+const MAX_WIPE_CHARS: usize = 32;
 const NOTES_FILE: &str = "server-intel-v1.json";
 const POP_FILE: &str = "pop-history-v1.bin";
 
 pub type ServerKey = (u32, u16);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlayStats {
+    pub total_secs: u64,
+    pub sessions: u32,
+    pub last_played_unix: u64,
+    pub crashes: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PopSample {
@@ -34,12 +45,19 @@ pub struct PopSample {
 #[serde(default)]
 struct NotesFile {
     notes: BTreeMap<String, String>,
+    collections: BTreeMap<String, String>,
+    wipes: BTreeMap<String, String>,
+    stats: BTreeMap<String, PlayStats>,
 }
 
 #[derive(Default)]
 pub struct ServerIntel {
     notes: FxHashMap<ServerKey, String>,
     notes_lower: FxHashMap<ServerKey, String>,
+    collections: FxHashMap<ServerKey, String>,
+    collections_lower: FxHashMap<ServerKey, String>,
+    wipes: FxHashMap<ServerKey, String>,
+    stats: FxHashMap<ServerKey, PlayStats>,
     pop: FxHashMap<ServerKey, Vec<PopSample>>,
     pub notes_rev: u64,
     notes_dirty: bool,
@@ -85,12 +103,87 @@ fn format_key(key: ServerKey) -> String {
     format!("{}:{}", Ipv4Addr::from(key.0), key.1)
 }
 
-fn sanitize_note(value: &str) -> String {
+fn sanitize_text(value: &str, max_chars: usize) -> String {
     value
         .chars()
         .filter(|c| !c.is_control())
-        .take(MAX_NOTE_CHARS)
+        .take(max_chars)
         .collect()
+}
+
+fn sanitize_note(value: &str) -> String {
+    sanitize_text(value, MAX_NOTE_CHARS)
+}
+
+pub fn format_playtime(secs: u64) -> String {
+    if secs < 60 {
+        "<1m".to_owned()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 36_000 {
+        format!("{:.1}h", secs as f64 / 3600.0)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_ymd_days(raw: &str) -> Option<i64> {
+    let mut parts = raw.trim().split('-');
+    let y_str = parts.next()?;
+    let m_str = parts.next()?;
+    let d_str = parts.next()?;
+    if parts.next().is_some() || y_str.len() != 4 || m_str.len() != 2 || d_str.len() != 2 {
+        return None;
+    }
+    let y = y_str.parse::<i64>().ok()?;
+    let m = m_str.parse::<u32>().ok()?;
+    let d = d_str.parse::<u32>().ok()?;
+    if !(1970..=2200).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let max_d = match m {
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > max_d {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+pub fn format_wipe_badge(raw: &str, now_unix: u64) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(target_day) = parse_ymd_days(trimmed) {
+        let today = (now_unix / 86_400) as i64;
+        let diff = target_day - today;
+        return match diff.cmp(&0) {
+            std::cmp::Ordering::Greater => format!("Wipe in {diff}d"),
+            std::cmp::Ordering::Equal => "Wipe today".to_owned(),
+            std::cmp::Ordering::Less => format!("Wiped {}d ago", diff.abs()),
+        };
+    }
+    sanitize_text(trimmed, MAX_WIPE_CHARS)
 }
 
 pub fn encode_pop(pop: &FxHashMap<ServerKey, Vec<PopSample>>) -> Vec<u8> {
@@ -176,6 +269,30 @@ impl ServerIntel {
                     intel.notes.insert(key, clean);
                 }
             }
+            for (k, v) in parsed.collections {
+                if let Some(key) = parse_key_str(&k) {
+                    let clean = sanitize_text(v.trim(), MAX_COLLECTION_CHARS);
+                    if !clean.is_empty() {
+                        intel.collections_lower.insert(key, clean.to_lowercase());
+                        intel.collections.insert(key, clean);
+                    }
+                }
+            }
+            for (k, v) in parsed.wipes {
+                if let Some(key) = parse_key_str(&k) {
+                    let clean = sanitize_text(v.trim(), MAX_WIPE_CHARS);
+                    if !clean.is_empty() {
+                        intel.wipes.insert(key, clean);
+                    }
+                }
+            }
+            for (k, v) in parsed.stats {
+                if let Some(key) = parse_key_str(&k) {
+                    if v.sessions > 0 || v.total_secs > 0 || v.crashes > 0 {
+                        intel.stats.insert(key, v);
+                    }
+                }
+            }
         }
         if let Some(pop) = session::path(POP_FILE)
             .and_then(|p| bincache::load(&p, POP_MAGIC, POP_VERSION, POP_MAX_BYTES))
@@ -221,6 +338,99 @@ impl ServerIntel {
                 self.notes_lower.insert(key, clean.to_lowercase());
             }
             self.notes.insert(key, clean);
+        }
+        self.notes_rev = self.notes_rev.wrapping_add(1);
+        self.notes_dirty = true;
+        self.last_note_edit = Some(Instant::now());
+    }
+
+    #[inline]
+    pub fn collection(&self, key: ServerKey) -> &str {
+        self.collections.get(&key).map(String::as_str).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn collection_lower(&self, key: ServerKey) -> Option<&str> {
+        self.collections_lower.get(&key).map(String::as_str)
+    }
+
+    pub fn set_collection(&mut self, key: ServerKey, raw: String) {
+        let clean = sanitize_text(&raw, MAX_COLLECTION_CHARS);
+        let unchanged = match self.collections.get(&key) {
+            Some(prev) => prev == &clean,
+            None => clean.is_empty(),
+        };
+        if unchanged {
+            return;
+        }
+        if clean.trim().is_empty() {
+            self.collections.remove(&key);
+            self.collections_lower.remove(&key);
+        } else {
+            self.collections_lower.insert(key, clean.trim().to_lowercase());
+            self.collections.insert(key, clean);
+        }
+        self.notes_rev = self.notes_rev.wrapping_add(1);
+        self.notes_dirty = true;
+        self.last_note_edit = Some(Instant::now());
+    }
+
+    pub fn all_collections(&self) -> Vec<String> {
+        let mut by_lower: BTreeMap<String, String> = BTreeMap::new();
+        for val in self.collections.values() {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                by_lower
+                    .entry(trimmed.to_lowercase())
+                    .or_insert_with(|| trimmed.to_owned());
+            }
+        }
+        by_lower.into_values().collect()
+    }
+
+    #[inline]
+    pub fn wipe(&self, key: ServerKey) -> &str {
+        self.wipes.get(&key).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn set_wipe(&mut self, key: ServerKey, raw: String) {
+        let clean = sanitize_text(&raw, MAX_WIPE_CHARS);
+        let unchanged = match self.wipes.get(&key) {
+            Some(prev) => prev == &clean,
+            None => clean.is_empty(),
+        };
+        if unchanged {
+            return;
+        }
+        if clean.trim().is_empty() {
+            self.wipes.remove(&key);
+        } else {
+            self.wipes.insert(key, clean);
+        }
+        self.notes_rev = self.notes_rev.wrapping_add(1);
+        self.notes_dirty = true;
+        self.last_note_edit = Some(Instant::now());
+    }
+
+    #[inline]
+    pub fn stats(&self, key: ServerKey) -> Option<&PlayStats> {
+        self.stats.get(&key)
+    }
+
+    pub fn record_session(&mut self, key: ServerKey, elapsed_secs: u64, crashed: bool) {
+        if key.0 == 0 || key.1 == 0 {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let entry = self.stats.entry(key).or_default();
+        entry.total_secs = entry.total_secs.saturating_add(elapsed_secs);
+        entry.sessions = entry.sessions.saturating_add(1);
+        entry.last_played_unix = now;
+        if crashed {
+            entry.crashes = entry.crashes.saturating_add(1);
         }
         self.notes_rev = self.notes_rev.wrapping_add(1);
         self.notes_dirty = true;
@@ -290,7 +500,11 @@ impl ServerIntel {
             .pop
             .iter()
             .map(|(&k, v)| {
-                let prio = priority_keys.contains(&k) || self.notes_lower.contains_key(&k);
+                let prio = priority_keys.contains(&k)
+                    || self.notes_lower.contains_key(&k)
+                    || self.collections_lower.contains_key(&k)
+                    || self.wipes.contains_key(&k)
+                    || self.stats.contains_key(&k);
                 let last = v.last().copied().unwrap_or(PopSample {
                     unix_mins: 0,
                     players: 0,
@@ -336,8 +550,36 @@ impl ServerIntel {
                 notes.insert(format_key(key), trimmed.to_owned());
             }
         }
+        let mut collections = BTreeMap::new();
+        for (&key, val) in &self.collections {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                collections.insert(format_key(key), trimmed.to_owned());
+            }
+        }
+        let mut wipes = BTreeMap::new();
+        for (&key, val) in &self.wipes {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                wipes.insert(format_key(key), trimmed.to_owned());
+            }
+        }
+        let mut stats = BTreeMap::new();
+        for (&key, val) in &self.stats {
+            if val.sessions > 0 || val.total_secs > 0 || val.crashes > 0 {
+                stats.insert(format_key(key), val.clone());
+            }
+        }
         if let Some(path) = session::path(NOTES_FILE) {
-            if let Err(e) = session::store(&path, &NotesFile { notes }) {
+            if let Err(e) = session::store(
+                &path,
+                &NotesFile {
+                    notes,
+                    collections,
+                    wipes,
+                    stats,
+                },
+            ) {
                 tracing::warn!("Could not save server notes: {e}");
                 return;
             }
@@ -454,5 +696,46 @@ mod tests {
 
         intel.set_note(key, String::new());
         assert_eq!(intel.note(key), "");
+    }
+
+    #[test]
+    fn collections_wipes_and_playtime_round_trip() {
+        let mut intel = ServerIntel::default();
+        let k1 = (u32::from(Ipv4Addr::new(192, 0, 2, 10)), 2302);
+        let k2 = (u32::from(Ipv4Addr::new(192, 0, 2, 11)), 2302);
+        intel.set_collection(k1, "PvP Squad".into());
+        intel.set_collection(k2, "pvp squad".into());
+        intel.set_wipe(k1, "2027-01-05".into());
+        intel.record_session(k1, 3600, false);
+        intel.record_session(k1, 1800, true);
+        assert_eq!(intel.all_collections(), vec!["PvP Squad"]);
+        assert_eq!(intel.collection_lower(k1), Some("pvp squad"));
+        assert_eq!(intel.wipe(k1), "2027-01-05");
+        let st = intel.stats(k1).unwrap();
+        assert_eq!(st.total_secs, 5400);
+        assert_eq!(st.sessions, 2);
+        assert_eq!(st.crashes, 1);
+        assert_eq!(format_playtime(45), "<1m");
+        assert_eq!(format_playtime(2520), "42m");
+        assert_eq!(format_playtime(12240), "3.4h");
+        assert_eq!(format_playtime(43200), "12h");
+
+        // Backward compat: old JSON without new fields still parses.
+        let legacy: NotesFile =
+            serde_json::from_str(r#"{"notes":{"192.0.2.1:2302":"hello"}}"#).unwrap();
+        assert_eq!(legacy.notes.len(), 1);
+        assert!(legacy.collections.is_empty());
+        assert!(legacy.wipes.is_empty());
+        assert!(legacy.stats.is_empty());
+    }
+
+    #[test]
+    fn wipe_date_countdown_parsing() {
+        let base_day = days_from_civil(2026, 12, 28) as u64 * 86_400 + 3600;
+        assert_eq!(format_wipe_badge("2026-12-31", base_day), "Wipe in 3d");
+        assert_eq!(format_wipe_badge("2026-12-28", base_day), "Wipe today");
+        assert_eq!(format_wipe_badge("2026-12-26", base_day), "Wiped 2d ago");
+        assert_eq!(format_wipe_badge("Fridays 18:00", base_day), "Fridays 18:00");
+        assert_eq!(format_wipe_badge("2026-02-30", base_day), "2026-02-30");
     }
 }

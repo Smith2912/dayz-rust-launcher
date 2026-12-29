@@ -223,7 +223,7 @@ pub(in crate::gui) fn cached_card(row: &ServerRow) -> Option<ServerCard> {
     cached.card.sanitize()
 }
 
-pub(super) fn previous_snapshot(row: &ServerRow) -> Option<(Vec<u64>, u64)> {
+pub(in crate::gui) fn previous_snapshot(row: &ServerRow) -> Option<(Vec<u64>, u64)> {
     local::saved(row, "joined")
         .or_else(|| local::saved(row, "verified"))
         .map(|h| (h.mods, h.checked))
