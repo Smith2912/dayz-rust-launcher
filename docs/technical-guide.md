@@ -216,6 +216,23 @@ Built on top of `v0.5.0` with zero new crate dependencies and zero `cargo clippy
 
 `installed_theme` passed in `0.04 s`; `Publish-DayZMods.ps1` passed minimal, card, and invalid Discord URL rejection checks.
 
+### v0.7.0 Pre-Join Intelligence & Network Telemetry
+
+Built on top of `v0.6.0` with zero new crate dependencies and zero `cargo clippy --all-targets -- -D warnings` lints (`dayz-launcher-rs.exe` is `12,339,200` B, +64 KB vs `v0.6.0`; **117 passed, 0 failed, 18 ignored**).
+
+- **Pre-join download size & free-space guard (`src/gui/telemetry.rs`, `src/gui.rs`, `src/gui/review.rs`, `src/gui/servers_page.rs`):** When Join Review finishes with missing Workshop IDs, spawns `missing-sizes` to batch `ISteamUGC::query_items` (`set_allow_cached_response(300)`, chunks of 50, 6 s deadline) for `file_size` and reads exact `free_bytes_available_to_caller` via Win32 `GetDiskFreeSpaceExW` on the Workshop drive. Displays a `Ok` / `Low` (`< total + 1 GiB`) / `Insufficient` (`< total`) banner above the mod list and inline per-mod sizes (`Not installed (...)`) without blocking review.
+- **On-demand 5-packet A2S stability probe (`src/gui/telemetry.rs`, `src/gui.rs`, `src/gui/servers_page.rs`):** Sends 5 spaced `A2S_INFO` packets (160 ms interval, 1,100 ms timeout, handling `0x41` challenge replies), computes min/avg/max RTT, mean consecutive absolute jitter, and loss %, grades `Stable` / `Moderate` / `Unstable` / `Unreachable`, and renders 5 mini latency bars inside the expanded server card.
+- **Sunrise / sunset countdown (`src/gui/telemetry.rs`, `src/gui/servers_page.rs`):** Parses `HH:MM`, `etm` (day accel), and `entm` (night accel multiplier) tags using the same `06:00–19:00` daylight boundary as `browser.rs`, showing estimated real-world minutes to Sunrise/Sunset on the sun/moon hover tooltip and `"In-Game Time:"` detail line.
+
+#### Local browser benchmark (`v0.7.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 290 | `816.5 µs` | `7.63 µs` (86 hits) | `1.964 µs` (15 hits) | `6 ns` | `97 ns` |
+| Community | 9,466 | `11.180 ms` | `263.6 µs` (3,265 hits) | `157.7 µs` (2,257 hits) | `6 ns` | `734 ns` |
+
+`installed_theme` passed in `0.03 s`.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

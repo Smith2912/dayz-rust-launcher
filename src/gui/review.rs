@@ -172,6 +172,8 @@ pub(super) struct Review {
     pub source_error: Option<String>,
     pub password: String,
     pub generation: u64,
+    pub estimate: Option<super::telemetry::DownloadEstimate>,
+    pub estimate_loading: bool,
 }
 fn endpoint(row: &ServerRow) -> Result<SocketAddrV4, String> {
     let ip = row

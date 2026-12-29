@@ -10,6 +10,9 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 
 ## New features and improvements
 
+- **Know download size and free disk space before joining.** Opening a modded server's Join screen estimates how many MB or GB are missing, lists each missing mod's size, and warns you in amber or red if your Workshop drive is low or out of space.
+- **Test connection stability before committing.** Expand any server and click **Ping test** to run a quick 5-packet ping, jitter, and packet-loss check with color-coded stability bars—handy for spotting laggy servers before you gear up.
+- **Real-world sunrise and sunset countdown.** Hover over any server's sun or moon icon—or expand the row—to see the exact in-game time and roughly how many real minutes remain until sunrise or sunset based on that server's day/night speed.
 - **Finds DayZ on any Steam drive automatically.** Whether DayZ lives on `C:`, `D:`, `E:`, `F:`, or `G:`, the launcher checks all of your Steam library folders automatically.
 - **No duplicate launcher windows.** If the launcher is already open, launching it again—or clicking a `dayz://` join link—brings the existing window to the front and opens the server's Join screen right away.
 - **Check for updates and get help in one click.** Under **Options → Updates & Support**, click **Check for updates** anytime to see if a newer release is on GitHub (it never checks automatically or downloads without you), **Open data folder** to jump straight to your launcher files, or **Copy diagnostics** to copy a short privacy-safe summary for bug reports.
@@ -92,7 +95,7 @@ The warning can appear even when every mod is listed. If a server leaves a mod o
 
 *I ran two fresh side-by-side live server refreshes for v0.2.0 and averaged them above; both completed cleanly (~9,565 and ~9,605 live Community servers, 288 and 290 verified Official servers). Vanilla and v0.1.0 numbers are from the earlier paired tests on the same PC. Because Steam can vary from minute to minute, see every individual run in the [full results](docs/technical-guide.md#benchmark-details).*
 
-- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.6.0 keeps the v0.2.0 speed baseline** (`~0.16–0.27 ms` search/filter/sort across `9,466` servers, `6 ns` cached frames).
+- **Searching and sorting nearly 10,000 servers** takes about **0.2 milliseconds** when your filters change (and essentially zero while idle). **v0.7.0 keeps the v0.2.0 speed baseline** (`~0.16–0.26 ms` search/filter/sort across `9,466` servers, `6 ns` cached frames).
 - **Opening the launcher** is roughly **twice as fast as vanilla** (~0.47 s vs ~0.98 s in the latest paired runs; the remaining time is mostly Windows and graphics-driver setup).
 - **Checking mods** reads unchanged files in **~0.001 seconds** on this PC. Checking Steam for fresh updates takes about **0.20 seconds** on a cold click, or **0.03 seconds** when you click **Join** after previewing the server’s mod list. Downloads and loading into DayZ take extra time.
 

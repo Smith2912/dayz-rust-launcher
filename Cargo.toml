@@ -1,6 +1,6 @@
 [package]
 name = "dayz-launcher-rs"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Windows launcher for DayZ with a live Steam server browser, Workshop verification and BattlEye support"
 license = "MIT OR Apache-2.0"

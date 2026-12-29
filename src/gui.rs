@@ -29,6 +29,7 @@ pub mod servers_page;
 pub(crate) mod session;
 mod status;
 mod steam;
+mod telemetry;
 mod typography;
 mod widgets;
 
@@ -153,6 +154,8 @@ enum GuiEvent {
         errors: Vec<String>,
     },
     NewsFetched(Result<NewsCache, String>),
+    DownloadEstimate(u64, telemetry::DownloadEstimate),
+    PingProbeReady((String, u32), telemetry::PingProbeResult),
     ServerDetail(String, u32, String, String, u32, u32, u32), // ip, port, name, map, players, max, ping_ms
 }
 
@@ -212,6 +215,8 @@ pub struct LauncherApp {
     pub(super) intel: intel::ServerIntel,
     pub(super) watcher: watcher::SlotWatcher,
     pub(super) watch_auto_join: bool,
+    pub(super) ping_probes: rustc_hash::FxHashMap<(String, u32), telemetry::PingProbeResult>,
+    pub(super) ping_probing: rustc_hash::FxHashSet<(String, u32)>,
     pending_uri: Option<crate::protocol::ConnectUri>,
     session_be_events: Vec<(crate::executor::BattlEyeStatusCode, Option<String>)>,
     pub(super) diagnosis: Option<crate::diagnostics::Diagnosis>,
@@ -486,6 +491,8 @@ impl LauncherApp {
             intel: intel::ServerIntel::default(),
             watcher: watcher::SlotWatcher::default(),
             watch_auto_join: false,
+            ping_probes: rustc_hash::FxHashMap::default(),
+            ping_probing: rustc_hash::FxHashSet::default(),
             pending_uri: (!offline).then(|| cmd.connect_uri.clone()).flatten(),
             session_be_events: Vec::new(),
             diagnosis: None,
@@ -1717,11 +1724,50 @@ impl LauncherApp {
                                         req.items.iter().filter_map(|m| m.id).collect();
                                     crate::preflight::prewarm_versions(client, ids);
                                 }
+                                let missing_ids: Vec<u64> =
+                                    self.missing(req).into_iter().collect();
+                                if !missing_ids.is_empty() {
+                                    self.review.estimate_loading = true;
+                                    self.review.estimate = None;
+                                    let client = self.steam.connect().ok();
+                                    let game_dir = self.paths.game_dir.clone();
+                                    let tx_e = self.tx.clone();
+                                    let ctx_e = self.ui_context.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("missing-sizes".into())
+                                        .spawn(move || {
+                                            let sizes = telemetry::query_missing_sizes(
+                                                client.as_ref(),
+                                                &missing_ids,
+                                            );
+                                            let (free_bytes, drive_label) =
+                                                telemetry::disk_free_space(&game_dir);
+                                            let _ = tx_e.send(GuiEvent::DownloadEstimate(
+                                                g,
+                                                telemetry::DownloadEstimate {
+                                                    sizes,
+                                                    free_bytes,
+                                                    drive_label,
+                                                },
+                                            ));
+                                            ctx_e.request_repaint();
+                                        });
+                                }
                             }
                         }
                         self.review.result = Some(result);
                         self.review.confirm = false;
                     }
+                }
+                GuiEvent::DownloadEstimate(g, est) => {
+                    if g == self.review.generation {
+                        self.review.estimate = Some(est);
+                        self.review.estimate_loading = false;
+                    }
+                }
+                GuiEvent::PingProbeReady(key, res) => {
+                    self.ping_probing.remove(&key);
+                    self.ping_probes.insert(key, res);
                 }
                 GuiEvent::ArtReady(decoded) => {
                     let t = std::time::Instant::now();

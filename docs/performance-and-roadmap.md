@@ -81,10 +81,11 @@ Step-by-step milestone releases gated by zero compiler/clippy warnings, zero new
 - Atomic `ui.json` saves, non-test `.unwrap()` cleanup, 0-warning `cargo clippy --all-targets -- -D warnings`, GitHub Actions CI, issue templates, and `CHANGELOG.md`.
 - **Verified gates:** 112/112 unit tests passing, 0 clippy warnings, `Publish-DayZMods.ps1` self-test passing, `benchmark_local_browser` on 9,466 Community rows at `259.9 µs` filter+sort / `165.3 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,275,200` B (`0.6.0`).
 
-### v0.7.0 — Pre-Join Intelligence & Network Telemetry
+### v0.7.0 — Pre-Join Intelligence & Network Telemetry *(Shipped in `v0.7.0`)*
 - Pre-join missing-mod download size (MB/GB) and Workshop drive free-space guard.
 - On-demand 5-packet A2S ping, jitter, and packet-loss stability probe.
 - Real-world sunrise/sunset countdown from server in-game time and day/night acceleration.
+- **Verified gates:** 117/117 unit tests passing, 0 clippy warnings, `benchmark_local_browser` on 9,466 Community rows at `263.6 µs` filter+sort / `157.7 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,339,200` B (`0.7.0`).
 
 ### v0.8.0 — Server Organization, Comparison & Playtime / Mod Updates
 - Custom favorite server collections/folders.

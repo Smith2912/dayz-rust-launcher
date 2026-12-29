@@ -172,6 +172,9 @@ fn row(
     note_changed: &mut bool,
     card_cache: &mut rustc_hash::FxHashMap<(String, u32), Option<super::review::ServerCard>>,
     open_url: &mut Option<String>,
+    probe_result: Option<&super::telemetry::PingProbeResult>,
+    probing: bool,
+    probe_request: &mut Option<ServerRow>,
     buf: &mut String,
 ) -> (bool, bool) {
     use std::fmt::Write;
@@ -289,6 +292,10 @@ fn row(
         } else {
             draw_icon(ui, icons.night.as_ref(), time, TEXT);
         }
+        if let Some(sun) = super::telemetry::sun_countdown(&s.tags) {
+            ui.interact(time, ui.id().with(("sun-tip", i)), Sense::hover())
+                .on_hover_text(sun.tooltip());
+        }
     }
     buf.clear();
     match s.players {
@@ -316,7 +323,7 @@ fn row(
     }
     let join = hovered && button(ui, rect(end - 170., c - 14., 117., 28.), "JOIN", true);
     if selected {
-        let (detail, _) = ui.allocate_exact_size(vec2(r.width(), 255.), Sense::hover());
+        let (detail, _) = ui.allocate_exact_size(vec2(r.width(), 288.), Sense::hover());
         panel(
             ui,
             rect(
@@ -327,7 +334,7 @@ fn row(
             ),
             Color32::from_gray(51),
         );
-        let intel_box = rect(700., detail.top() + 20., (end - 705.).max(220.), 225.);
+        let intel_box = rect(700., detail.top() + 20., (end - 705.).max(220.), 258.);
         panel(ui, intel_box, Color32::from_gray(26));
         border(ui, intel_box, LINE);
         draw_intel_card(
@@ -341,6 +348,9 @@ fn row(
             watch_auto_join,
             watch_action,
             note_changed,
+            probe_result,
+            probing,
+            probe_request,
         );
         let cached_card = card_cache
             .entry((s.ip.clone(), s.port))
@@ -425,6 +435,9 @@ fn draw_intel_card(
     watch_auto_join: &mut bool,
     watch_action: &mut Option<(ServerRow, bool)>,
     note_changed: &mut bool,
+    probe_result: Option<&super::telemetry::PingProbeResult>,
+    probing: bool,
+    probe_request: &mut Option<ServerRow>,
 ) {
     let bx = box_r.left();
     let by = box_r.top();
@@ -639,6 +652,70 @@ fn draw_intel_card(
         };
         text(ui, bx + 10., by + 206., status_line.0, 12., status_line.1);
     }
+    let probe_btn_label = if probing { "Probing…" } else { "Ping test" };
+    if button(
+        ui,
+        rect(bx + 10., by + 224., 96., 26.),
+        probe_btn_label,
+        probing,
+    ) && !probing
+    {
+        *probe_request = Some(s.clone());
+    }
+    let (probe_txt, probe_col) = if probing {
+        ("Running 5-packet A2S probe…".to_owned(), MUTED)
+    } else if let Some(res) = probe_result {
+        let col = match res.grade() {
+            super::telemetry::StabilityGrade::Stable => Color32::from_rgb(0x00, 0xE0, 0x90),
+            super::telemetry::StabilityGrade::Moderate => Color32::from_rgb(0xE0, 0xA8, 0x2E),
+            super::telemetry::StabilityGrade::Unstable
+            | super::telemetry::StabilityGrade::Unreachable => RED_HOVER,
+        };
+        (res.summary(), col)
+    } else {
+        ("5-packet A2S ping, jitter & loss test".to_owned(), MUTED)
+    };
+    let bars_w = if probe_result.is_some() && bw >= 420. {
+        50.
+    } else {
+        0.
+    };
+    ui.painter()
+        .with_clip_rect(rect(
+            bx + 114.,
+            by + 224.,
+            (bw - 124. - bars_w).max(40.),
+            26.,
+        ))
+        .display_text(
+            pos2(bx + 116., by + 237.),
+            Align2::LEFT_CENTER,
+            &probe_txt,
+            FontId::proportional(11.5),
+            probe_col,
+        );
+    if let Some(res) = probe_result.filter(|_| bw >= 420.) {
+        let max_rtt = res.max_ms.max(100) as f32;
+        let base_x = bx + bw - 10. - (5. * 8. - 2.);
+        let base_y = by + 246.;
+        for (bi, sample) in res.samples_ms.iter().take(5).enumerate() {
+            let x0 = base_x + bi as f32 * 8.;
+            match sample {
+                Some(ms) => {
+                    let h = ((*ms as f32 / max_rtt) * 18.).clamp(4., 18.);
+                    ui.painter().rect_filled(
+                        rect(x0, base_y - h, 6., h),
+                        0.,
+                        ping_color(*ms),
+                    );
+                }
+                None => {
+                    ui.painter()
+                        .rect_filled(rect(x0, base_y - 3., 6., 3.), 0., RED);
+                }
+            }
+        }
+    }
 }
 fn details(ui: &egui::Ui, s: &ServerRow, x: f32, y: f32, full: bool) {
     let tag = |k: &str| {
@@ -695,6 +772,11 @@ fn details(ui: &egui::Ui, s: &ServerRow, x: f32, y: f32, full: bool) {
             "DLCs:",
             s.required_dlc().map_or("–", |(_, name)| name).into(),
         ),
+    ]);
+    if let Some(sun) = super::telemetry::sun_countdown(&s.tags) {
+        fields.push(("In-Game Time:", sun.short_label()));
+    }
+    fields.extend([
         ("Day Acceleration:", tag("etm")),
         ("Night Acceleration:", tag("entm")),
         ("IP Address:", format!("{} : {}", s.ip, s.port)),
@@ -1287,6 +1369,54 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                     }
                     top += card_h + 10.;
                 }
+                if !missing.is_empty() && (app.review.estimate_loading || app.review.estimate.is_some()) {
+                    let est_r = rect(x, top, w, 34.);
+                    let (bg, br, msg, fg) = if app.review.estimate_loading {
+                        (
+                            Color32::from_gray(28),
+                            LINE,
+                            format!(
+                                "Estimating download size for {} missing mod(s)…",
+                                missing.len()
+                            ),
+                            MUTED,
+                        )
+                    } else if let Some((health, summary)) = app
+                        .review
+                        .estimate
+                        .as_ref()
+                        .and_then(|e| e.summary_for(&missing))
+                    {
+                        match health {
+                            super::telemetry::DiskHealth::Ok => (
+                                Color32::from_rgb(0x11, 0x3A, 0x29),
+                                Color32::from_rgb(0x00, 0xD0, 0x84),
+                                summary,
+                                Color32::from_rgb(0x88, 0xFF, 0xCC),
+                            ),
+                            super::telemetry::DiskHealth::Low => (
+                                Color32::from_rgb(0x52, 0x34, 0x0A),
+                                Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                                summary,
+                                Color32::from_rgb(0xFF, 0xD6, 0x85),
+                            ),
+                            super::telemetry::DiskHealth::Insufficient => (
+                                Color32::from_rgb(0x4A, 0x10, 0x10),
+                                RED_HOVER,
+                                summary,
+                                Color32::from_rgb(0xFF, 0x9E, 0x9E),
+                            ),
+                        }
+                    } else {
+                        (Color32::from_gray(28), LINE, String::new(), MUTED)
+                    };
+                    if !msg.is_empty() {
+                        ui.painter().rect_filled(est_r, 0., bg);
+                        border(ui, est_r, br);
+                        text(ui, est_r.left() + 12., est_r.center().y, msg, 12.5, fg);
+                        top += 42.;
+                    }
+                }
                 panel(ui, rect(x, top, w, 42.), LINE);
                 text(
                     ui,
@@ -1338,7 +1468,32 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         let cy=top+58.+32.*i as f32;
                         if cy+16.<ui.clip_rect().top(){continue}
                         if cy-16.>ui.clip_rect().bottom(){break}
-                        let state=match item.id{None=>"ID unavailable",Some(_) if matches!(status,Some(ListStatus::SteamUnavailable{first,..}) if i==first)=>"Unverified",Some(id) if app.steam.busy(id)=>"Downloading…",Some(id) if missing.contains(&id)=>"Not installed",_=>"Installed"};
+                        let mod_size = item
+                            .id
+                            .filter(|id| missing.contains(id) && !app.steam.busy(*id))
+                            .and_then(|id| {
+                                app.review
+                                    .estimate
+                                    .as_ref()
+                                    .and_then(|e| e.sizes.get(&id).copied())
+                                    .filter(|&b| b > 0)
+                            });
+                        let state = match item.id {
+                            None => "ID unavailable".to_owned(),
+                            Some(_)
+                                if matches!(status, Some(ListStatus::SteamUnavailable { first, .. }) if i == first) =>
+                            {
+                                "Unverified".to_owned()
+                            }
+                            Some(id) if app.steam.busy(id) => "Downloading…".to_owned(),
+                            Some(id) if missing.contains(&id) => match mod_size {
+                                Some(sz) => {
+                                    format!("Not installed ({})", super::downloads::format_bytes(sz))
+                                }
+                                None => "Not installed".to_owned(),
+                            },
+                            _ => "Installed".to_owned(),
+                        };
                         let pill_kind = item.id.and_then(|id| {
                             let d = active_diff?;
                             if d.added.contains(&id) {
@@ -1349,16 +1504,27 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                                 None
                             }
                         });
-                        let name_pad = if pill_kind.is_some() { 315. } else { 235. };
-                        ui.painter().with_clip_rect(rect(x+10.,cy-15.,(w-name_pad).max(60.),30.)).display_text(pos2(x+14.,cy),Align2::LEFT_CENTER,&item.name,FontId::proportional(14.),TEXT);
+                        let state_x = if mod_size.is_some() {
+                            r.right() - 252.
+                        } else {
+                            r.right() - 210.
+                        };
+                        let pill_right = state_x - 10.;
+                        let pill_w = pill_kind.map_or(0., |(pl, _, _)| {
+                            (if pl == "NEW" { 42. } else { 68. }) + 8.
+                        });
+                        let name_w = (pill_right - pill_w - (x + 14.) - 6.).max(60.);
+                        ui.painter().with_clip_rect(rect(x+10.,cy-15.,name_w,30.)).display_text(pos2(x+14.,cy),Align2::LEFT_CENTER,&item.name,FontId::proportional(14.),TEXT);
                         if let Some((plabel, pfill, pstroke)) = pill_kind {
                             let pw = if plabel == "NEW" { 42. } else { 68. };
-                            let pr = rect(r.right() - 220. - pw, cy - 9., pw, 18.);
+                            let pr = rect(pill_right - pw, cy - 9., pw, 18.);
                             ui.painter().rect_filled(pr, 3., pfill);
                             border(ui, pr, pstroke);
                             ui.painter().display_text(pr.center() - vec2(0., 0.5), Align2::CENTER_CENTER, plabel, FontId::proportional(10.5), WHITE);
                         }
-                        text(ui,r.right()-210.,cy,state,14.,if state=="Installed"{TEXT}else{RED_HOVER});
+                        let state_font = if mod_size.is_some() { 12.5 } else { 14. };
+                        let state_col = if state == "Installed" { TEXT } else { RED_HOVER };
+                        text(ui, state_x, cy, state, state_font, state_col);
                         if let Some(id)=item.id{
                             if button(ui,rect(r.right()-90.,cy-13.,82.,26.),"Workshop",false){super::pages::steam_link(ui,app,&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));}
                         }
@@ -1952,6 +2118,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let mut note_changed = false;
     let mut watch_action: Option<(ServerRow, bool)> = None;
     let mut open_url: Option<String> = None;
+    let mut probe_request: Option<ServerRow> = None;
     let visible = {
         let _ = app.browser.visible_cached_with(
             &app.servers,
@@ -2000,7 +2167,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 start
                     + i as f32 * ROW_H
                     + if expanded.is_some_and(|j| i > j) {
-                        255.
+                        288.
                     } else {
                         0.
                     }
@@ -2025,6 +2192,9 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     break;
                 }
                 let s = &mut app.servers[i];
+                let pkey = (s.ip.clone(), s.port);
+                let probe_res = app.ping_probes.get(&pkey);
+                let is_probing = app.ping_probing.contains(&pkey);
                 let (toggled, connect) = row(
                     ui,
                     s,
@@ -2040,6 +2210,9 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut note_changed,
                     &mut app.browser.card_cache,
                     &mut open_url,
+                    probe_res,
+                    is_probing,
+                    &mut probe_request,
                     &mut scratch,
                 );
                 if toggled {
@@ -2062,6 +2235,30 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     }
     if let Some(url) = open_url {
         super::pages::steam_link(ui, app, &url);
+    }
+    if let Some(target) = probe_request {
+        if !app.offline() {
+            if let Ok(ip) = target.ip.parse::<std::net::Ipv4Addr>() {
+                let qport = target
+                    .query
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .or_else(|| u16::try_from(target.port).ok().and_then(|p| p.checked_add(1)))
+                    .unwrap_or(27016);
+                let pkey = (target.ip.clone(), target.port);
+                if app.ping_probing.insert(pkey.clone()) {
+                    let tx_p = app.tx.clone();
+                    let ctx_p = app.ui_context.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("ping-probe".into())
+                        .spawn(move || {
+                            let res = super::telemetry::probe_server_a2s(ip, qport);
+                            let _ = tx_p.send(GuiEvent::PingProbeReady(pkey, res));
+                            ctx_p.request_repaint();
+                        });
+                }
+            }
+        }
     }
     if let Some((target_row, start)) = watch_action {
         if start {

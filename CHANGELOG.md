@@ -2,6 +2,11 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
+## v0.7.0 — Pre-Join Intelligence & Network Telemetry
+- **Pre-join download size & Workshop drive free-space guard:** Queries cached Steam Workshop `file_size` metadata in batches for missing mods, shows per-mod sizes on Join Review rows, checks exact free bytes on the Workshop drive (`GetDiskFreeSpaceExW`), and displays green/amber/red space warnings (`< 1 GiB` margin = Low, `< total` = Insufficient).
+- **On-demand 5-packet A2S ping, jitter & packet-loss probe:** Click **Ping test** on any expanded server row to send 5 spaced `A2S_INFO` queries (handling challenge replies) and view `Stable`/`Moderate`/`Unstable`/`Unreachable` grades, average RTT, jitter, packet loss, and 5 mini latency bars.
+- **Real-world sunrise/sunset countdown:** Parses server `HH:MM`, `etm`, and `entm` tags to display estimated real-world minutes until sunrise or sunset on the server row sun/moon tooltip and **In-Game Time** detail field.
+
 ## v0.6.0 — Core Hardening & Foundation
 
 ### Highlights
