@@ -151,9 +151,7 @@ impl Views {
     }
     pub(super) fn save(&self) {
         if let Some(p) = preferences_path() {
-            if let Err(e) = std::fs::create_dir_all(p.parent().unwrap())
-                .and_then(|_| std::fs::write(p, serde_json::to_vec_pretty(&self.preferences())?))
-            {
+            if let Err(e) = session::store(&p, &self.preferences()) {
                 tracing::warn!("Could not save launcher preferences: {e}");
             }
         }
@@ -685,7 +683,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let (canvas, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 672.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 820.), Sense::hover());
                 let oy = canvas.top() - 120.;
                 text(ui, 256., 144. + oy, "Configuration", 16., RED_HOVER);
                 for (y, s) in [
@@ -807,6 +805,109 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     13.5,
                     MUTED,
                 );
+                text(ui, 256., 808. + oy, "Updates & Support", 16., RED_HOVER);
+                let check_label = if app.update_checking {
+                    "Checking…"
+                } else {
+                    "Check for updates"
+                };
+                if button(ui, rect(258., 828. + oy, 168., 28.), check_label, false)
+                    && !app.update_checking
+                {
+                    app.update_checking = true;
+                    app.update_status = None;
+                    let tx_u = app.tx.clone();
+                    let ctx_u = app.ui_context.clone();
+                    let cur = env!("CARGO_PKG_VERSION").to_owned();
+                    let _ = std::thread::Builder::new()
+                        .name("update-check".into())
+                        .spawn(move || {
+                            let res = crate::updates::check_latest(&cur);
+                            let _ = tx_u.send(GuiEvent::UpdateChecked(res));
+                            ctx_u.request_repaint();
+                        });
+                }
+                if app.update_checking {
+                    text(ui, 440., 842. + oy, "Checking GitHub releases…", 13.5, MUTED);
+                } else {
+                    match app.update_status.clone() {
+                        None => text(
+                            ui,
+                            440.,
+                            842. + oy,
+                            format!("Version {} · manual check only", env!("CARGO_PKG_VERSION")),
+                            13.5,
+                            MUTED,
+                        ),
+                        Some(crate::updates::UpdateCheck::UpToDate { latest, .. }) => text(
+                            ui,
+                            440.,
+                            842. + oy,
+                            format!("Up to date (v{latest})"),
+                            13.5,
+                            Color32::from_rgb(0x00, 0xE0, 0x90),
+                        ),
+                        Some(crate::updates::UpdateCheck::Available { latest, url, .. }) => {
+                            text(
+                                ui,
+                                440.,
+                                842. + oy,
+                                format!("Update available: v{latest}"),
+                                13.5,
+                                Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                            );
+                            if button(ui, rect(626., 828. + oy, 118., 28.), "Download ↗", true) {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        }
+                        Some(crate::updates::UpdateCheck::Error(err)) => {
+                            text(ui, 440., 842. + oy, err, 13.5, MUTED);
+                        }
+                    }
+                }
+                if button(ui, rect(258., 868. + oy, 168., 28.), "Open data folder", false) {
+                    if let Some(dir) = session::path("") {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                    }
+                }
+                if button(ui, rect(436., 868. + oy, 168., 28.), "Copy diagnostics", false) {
+                    let backend = if cfg!(feature = "wgpu-backend") {
+                        "wgpu"
+                    } else {
+                        "glow"
+                    };
+                    let enabled = app.mod_list.iter().filter(|m| m.enabled).count();
+                    let summary = format!(
+                        "DayZ Rust Launcher v{} | DayZ {} | Windows x86_64 | Backend: {} | Mods: {} ({} enabled) | Safe mode: {}",
+                        env!("CARGO_PKG_VERSION"),
+                        app.game_version,
+                        backend,
+                        app.mod_list.len(),
+                        enabled,
+                        app.safe_mode
+                    );
+                    ui.output_mut(|o| o.copied_text = summary);
+                    app.support_notice = Some("Copied redacted summary to clipboard".into());
+                }
+                if let Some(msg) = &app.support_notice {
+                    text(
+                        ui,
+                        618.,
+                        882. + oy,
+                        msg,
+                        13.5,
+                        Color32::from_rgb(0x00, 0xE0, 0x90),
+                    );
+                }
+                text(
+                    ui,
+                    258.,
+                    908. + oy,
+                    "Checks GitHub only when clicked. Diagnostics exclude Steam IDs and local paths.",
+                    13.5,
+                    MUTED,
+                );
                 for (idx, (y, label)) in [
                     (239., "Minimize Launcher to tray"),
                     (357., "Use Steam client instead of the web browser"),
@@ -829,10 +930,8 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
             });
     }
-    if app.views.preferences() != before {
-        if !app.safe_mode && !app.offline() {
-            app.views.save();
-        }
+    if app.views.preferences() != before && !app.safe_mode && !app.offline() {
+        app.views.save();
     }
 }
 
@@ -1266,10 +1365,8 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
             }
         }
     });
-    if changed {
-        if !app.safe_mode && !app.offline() {
-            app.views.save();
-        }
+    if changed && !app.safe_mode && !app.offline() {
+        app.views.save();
     }
     if let Some(tweak) = apply_tweak {
         let cpu = crate::profiles::recommended_cpu_count();

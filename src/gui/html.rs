@@ -123,11 +123,10 @@ fn parse_style_attr(style: &str) -> Style {
         match k.as_str() {
             "color" => s.color = parse_color(v),
             "font-size" => {
-                if let Some(num) = v
+                if let Ok(num) = v
                     .trim_end_matches("px")
                     .trim_end_matches("pt")
                     .parse::<f32>()
-                    .ok()
                 {
                     s.size = Some(num);
                 } else if let Some(pct) = v.strip_suffix('%') {

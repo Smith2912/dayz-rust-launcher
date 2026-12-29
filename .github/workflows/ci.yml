@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --locked --bin dayz-launcher-rs --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --locked --bin dayz-launcher-rs
+
+      - name: Release build
+        shell: pwsh
+        run: .\build.ps1 -Release
+
+      - name: Self-test Publish-DayZMods.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:TEMP ('dz-manifest-ci-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+          try {
+              $idFile = Join-Path $tmp 'ids.txt'
+              $minOut = Join-Path $tmp 'min.json'
+              $cardOut = Join-Path $tmp 'card.json'
+              [System.IO.File]::WriteAllText($idFile, "1559212036`n1564026768`n", (New-Object System.Text.UTF8Encoding($false)))
+
+              .\Publish-DayZMods.ps1 -ServerIp '203.0.113.10' -GamePort 2302 -QueryPort 27016 -IdFile $idFile -OutputFile $minOut
+              $minJson = Get-Content -Raw -Path $minOut | ConvertFrom-Json
+              if ($null -ne $minJson.PSObject.Properties['card']) { throw 'minimal mode unexpectedly included card' }
+              if ($minJson.schema -ne 1 -or $minJson.mods.Count -ne 2) { throw 'minimal mode output invalid' }
+
+              .\Publish-DayZMods.ps1 -ServerIp '203.0.113.10' -GamePort 2302 -QueryPort 27016 -IdFile $idFile -OutputFile $cardOut `
+                  -Tagline 'Vanilla+ Chernarus PvP' `
+                  -Discord 'https://discord.gg/example123' `
+                  -Website 'https://example.org/dayz' `
+                  -WipeSchedule 'First Friday monthly' `
+                  -LastWipe '2026-12-04' `
+                  -NextWipe '2027-01-01' `
+                  -Rules @('No cheating', 'Be respectful')
+              $cardJson = Get-Content -Raw -Path $cardOut | ConvertFrom-Json
+              if (-not $cardJson.card -or $cardJson.card.discord -ne 'https://discord.gg/example123' -or $cardJson.card.rules.Count -ne 2) {
+                  throw 'card mode output invalid'
+              }
+
+              $rejected = $false
+              try {
+                  .\Publish-DayZMods.ps1 -ServerIp '203.0.113.10' -GamePort 2302 -QueryPort 27016 -IdFile $idFile -OutputFile $cardOut -Discord 'http://evil.example/invite'
+              } catch {
+                  $rejected = $true
+              }
+              if (-not $rejected) { throw 'invalid discord URL was not rejected' }
+          } finally {
+              Remove-Item -Recurse -Force -Path $tmp -ErrorAction SilentlyContinue
+          }

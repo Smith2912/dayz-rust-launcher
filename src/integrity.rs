@@ -578,14 +578,14 @@ pub fn verify(
 }
 
 fn complete_file(tracker: &Arc<ModTracker>, done: &AtomicUsize, db: &Mutex<VerifiedDb>) {
-    if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-        if !tracker.failed.load(Ordering::Relaxed) {
-            if let Some(mid) = tracker.manifest_id {
-                let next = std::mem::take(&mut *tracker.next_records.lock().unwrap());
-                db.lock().unwrap().update_manifest(mid, next);
-            }
-            done.fetch_add(1, Ordering::Relaxed);
+    if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+        && !tracker.failed.load(Ordering::Relaxed)
+    {
+        if let Some(mid) = tracker.manifest_id {
+            let next = std::mem::take(&mut *tracker.next_records.lock().unwrap());
+            db.lock().unwrap().update_manifest(mid, next);
         }
+        done.fetch_add(1, Ordering::Relaxed);
     }
 }
 

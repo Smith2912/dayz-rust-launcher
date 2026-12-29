@@ -1843,15 +1843,15 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
             if button(ui, rect(x + 14., by, 122., 34.), "Rescan PBOs", false) {
                 rescan = true;
             }
-            if app.mod_graph_report.load_order_count() > 0 {
-                if button(
+            if app.mod_graph_report.load_order_count() > 0
+                && button(
                     ui,
                     rect(x + 148., by, 174., 34.),
                     "Fix All Order Issues",
                     true,
-                ) {
-                    fix_all = true;
-                }
+                )
+            {
+                fix_all = true;
             }
             if button(ui, rect(r.right() - 108., by, 94., 34.), "Close", false)
                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -2086,7 +2086,7 @@ fn disk_cleaner_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                         ui.painter().display_text(
                             pos2(row_r.right() - 10., row_r.center().y),
                             Align2::RIGHT_CENTER,
-                            &super::downloads::format_bytes(item.size_bytes),
+                            super::downloads::format_bytes(item.size_bytes),
                             FontId::proportional(13.),
                             WHITE,
                         );
@@ -2442,6 +2442,41 @@ pub(super) fn apply_preset(app: &mut LauncherApp) {
     }
 }
 
+/// Copy only ordinary files and folders to a new child of the picked directory.
+/// Refuse an existing destination, self-copy and nested junctions.
+fn copy_mod(source: &Path, parent: &Path) -> std::io::Result<String> {
+    use std::{fs, io, os::windows::fs::MetadataExt};
+    fn copy_children(src: &Path, out: &Path) -> io::Result<()> {
+        for file in fs::read_dir(src)? {
+            let entry = file?;
+            let md = fs::symlink_metadata(entry.path())?;
+            if md.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::other("Nested links cannot be copied"));
+            }
+            let dest = out.join(entry.file_name());
+            if md.is_dir() {
+                fs::create_dir(&dest)?;
+                copy_children(&entry.path(), &dest)?
+            } else if md.is_file() {
+                let mut from = fs::File::open(entry.path())?;
+                let mut to = fs::File::create_new(dest)?;
+                io::copy(&mut from, &mut to)?;
+            }
+        }
+        Ok(())
+    }
+    let src = source.canonicalize()?;
+    if parent.canonicalize()?.starts_with(&src) {
+        return Err(io::Error::other(
+            "Pick a destination outside the source folder",
+        ));
+    }
+    let out = parent.join(source.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    fs::create_dir(&out)?;
+    copy_children(&src, &out)?;
+    Ok(out.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2507,39 +2542,4 @@ mod tests {
         assert!(matches_path(&m, "!dzbl/@Mod_123"));
         assert!(!matches_path(&m, "!dzbl/@Other_123"));
     }
-}
-
-/// Copy only ordinary files and folders to a new child of the picked directory.
-/// Refuse an existing destination, self-copy and nested junctions.
-fn copy_mod(source: &Path, parent: &Path) -> std::io::Result<String> {
-    use std::{fs, io, os::windows::fs::MetadataExt};
-    fn copy_children(src: &Path, out: &Path) -> io::Result<()> {
-        for file in fs::read_dir(src)? {
-            let entry = file?;
-            let md = fs::symlink_metadata(entry.path())?;
-            if md.file_attributes() & 0x400 != 0 {
-                return Err(io::Error::other("Nested links cannot be copied"));
-            }
-            let dest = out.join(entry.file_name());
-            if md.is_dir() {
-                fs::create_dir(&dest)?;
-                copy_children(&entry.path(), &dest)?
-            } else if md.is_file() {
-                let mut from = fs::File::open(entry.path())?;
-                let mut to = fs::File::create_new(dest)?;
-                io::copy(&mut from, &mut to)?;
-            }
-        }
-        Ok(())
-    }
-    let src = source.canonicalize()?;
-    if parent.canonicalize()?.starts_with(&src) {
-        return Err(io::Error::other(
-            "Pick a destination outside the source folder",
-        ));
-    }
-    let out = parent.join(source.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    fs::create_dir(&out)?;
-    copy_children(&src, &out)?;
-    Ok(out.display().to_string())
 }

@@ -291,10 +291,9 @@ impl Host {
         })
     }
 }
-async fn answer(
-    mut stream: TcpStream,
-    shares: Arc<HashMap<Key, (u64, Arc<Vec<u8>>)>>,
-) -> std::io::Result<()> {
+type ShareMap = Arc<HashMap<Key, (u64, Arc<Vec<u8>>)>>;
+
+async fn answer(mut stream: TcpStream, shares: ShareMap) -> std::io::Result<()> {
     let mut buf = [0; 40];
     stream.read_exact(&mut buf).await?;
     if &buf[..8] == QUERY {

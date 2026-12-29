@@ -67,3 +67,38 @@ Seamless DayZ dark/red visual theme with optional expanded Pro views. Every feat
 - CPU/launch performance profiles & multi-profile switcher.
 - Rich verified server cards (Discord/wipe/rules metadata).
 - **Verified gates:** 105/105 unit tests passing, 0 compiler warnings, `Publish-DayZMods.ps1` minimal/card/validation tests passing, `benchmark_local_browser` on 9,466 Community rows at `270.5 µs` filter+sort / `158.1 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,212,736` B.
+
+---
+
+## Phase 3: Road to v1.0.0
+
+Step-by-step milestone releases gated by zero compiler/clippy warnings, zero new performance regressions, and full live screenshot verification.
+
+### v0.6.0 — Core Hardening & Foundation *(Shipped in `v0.6.0`)*
+- Multi-library Steam discovery (`libraryfolders.vdf` modern & legacy + `HKLM`/`WOW6432Node`/`HKCU` + `C:`–`G:` + `DAYZ_GAME_DIR`).
+- Single-instance guard + session-scoped Windows named-pipe `dayz://` forwarding.
+- Opt-in GitHub update checker (`Options → Updates & Support`), Open data folder, and Copy redacted diagnostics.
+- Atomic `ui.json` saves, non-test `.unwrap()` cleanup, 0-warning `cargo clippy --all-targets -- -D warnings`, GitHub Actions CI, issue templates, and `CHANGELOG.md`.
+- **Verified gates:** 112/112 unit tests passing, 0 clippy warnings, `Publish-DayZMods.ps1` self-test passing, `benchmark_local_browser` on 9,466 Community rows at `259.9 µs` filter+sort / `165.3 µs` smart+tag / `6 ns` cached hit, `installed_theme` passed, EXE `12,275,200` B (`0.6.0`).
+
+### v0.7.0 — Pre-Join Intelligence & Network Telemetry
+- Pre-join missing-mod download size (MB/GB) and Workshop drive free-space guard.
+- On-demand 5-packet A2S ping, jitter, and packet-loss stability probe.
+- Real-world sunrise/sunset countdown from server in-game time and day/night acceleration.
+
+### v0.8.0 — Server Organization, Comparison & Playtime / Mod Updates
+- Custom favorite server collections/folders.
+- Side-by-side server compare (ping, shared vs extra mods, download GB).
+- 1-click Rejoin Same Server from the crash/kick analyzer.
+- Local per-server playtime, session, and wipe tracker.
+- Recent Workshop mod updates feed with 1-click Update All Outdated.
+
+### v0.9.0 — DayZ Config & Keybind Manager + Visual Tweaker + Power-User UI
+- `Documents\DayZ` keybind, HUD, and video config snapshot backup & restore.
+- Safe visual FPS/graphics config tweaker (`viewDistance`, `preferredObjectViewDistance`, `sceneComplexity`, `shadowZDistance`, FOV) with automatic backup.
+- Official `.html` preset import + drag-and-drop file import onto the launcher window.
+- Compact Pro server table density and optional accent themes.
+
+### v1.0.0 — Local Test Server / Offline Practice Mode & Final 1.0 Release
+- One-click local `DayZServer_x64.exe` / offline practice mode using the active mod preset, wired into Mod Graph and Crash Analyzer.
+- Final end-to-end live verification and benchmark pass.

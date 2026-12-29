@@ -106,6 +106,7 @@ impl SlotWatcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_detail(
         &mut self,
         ip: &str,

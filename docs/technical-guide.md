@@ -198,6 +198,24 @@ Built on top of `v0.4.0` with zero new crate dependencies and zero compiler warn
 
 `installed_theme` passed in `0.02 s`; `Publish-DayZMods.ps1` passed minimal mode, full `card` mode, and invalid Discord URL rejection checks.
 
+### v0.6.0 Core Hardening & Foundation
+
+Built on top of `v0.5.0` with zero new crate dependencies and zero `cargo clippy --all-targets -- -D warnings` lints (`dayz-launcher-rs.exe` is `12,275,200` B, +62 KB vs `v0.5.0`; **112 passed, 0 failed, 18 ignored**).
+
+- **Multi-library Steam DayZ discovery (`src/locator.rs`):** Checks `DAYZ_GAME_DIR` (if set and containing `DayZ_x64.exe`), Bohemia registry keys (`HKLM` and `WOW6432Node`), Steam registry roots (`HKLM`, `WOW6432Node`, `HKCU`), modern and legacy `steamapps\libraryfolders.vdf` entries, and standard Steam paths across `C:`–`G:`.
+- **Single-instance guard & live `dayz://` IPC (`src/instance.rs`, `src/main.rs`, `src/gui/desktop.rs`, `src/gui.rs`):** Acquires `Local\DayZRustLauncher_SingleInstance_v1` and listens on session-scoped `\\.\pipe\DayZRustLauncher_IPC_v1_s{session_id}` (disabled during headless `-nolauncher` and debug `DAYZ_UI_CAPTURE` sweeps). Secondary launches and `dayz://connect/...` links validate payloads strictly via `protocol::parse_connect_uri`, restore/focus the running window, and route links into Join Review.
+- **Opt-in update checker & support tools (`src/updates.rs`, `src/gui/pages.rs`):** Adds **Options → Updates & Support** with manual **Check for updates** (`api.github.com` only on click, 8 s timeout, 64 KiB body cap, strict release URL allowlist, never auto-downloads), **Open data folder**, and **Copy diagnostics** (redacted summary excluding Steam IDs and local paths).
+- **Hygiene, CI & templates:** Switched `Views::save()` to atomic `session::store()`, removed non-test `.unwrap()` calls in shell/font/texture/preferences paths, resolved all 24 clippy lints, and added `.github/workflows/ci.yml`, `.github/ISSUE_TEMPLATE/`, and `CHANGELOG.md`.
+
+#### Local browser benchmark (`v0.6.0`, release, `benchmark_local_browser`)
+
+| Catalog | Rows | Cold load+index | Filter+sort | Smart+tag (`map:ch ping:<120 nonfull be`) | Cached hit | Unfiltered |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 290 | `4.628 ms` | `7.704 µs` (86 hits) | `1.965 µs` (15 hits) | `6 ns` | `101 ns` |
+| Community | 9,466 | `14.975 ms` | `259.9 µs` (3,265 hits) | `165.3 µs` (2,257 hits) | `6 ns` | `727 ns` |
+
+`installed_theme` passed in `0.04 s`; `Publish-DayZMods.ps1` passed minimal, card, and invalid Discord URL rejection checks.
+
 ### Workshop and large lists
 
 - **80 already installed Workshop mods.** An earlier Rust build took 28.76 s. After the changes, the first full check read 31,292,673,840 bytes in 15.72 s. Five repeat checks took 307.5, 231.2, 247.3, 265.2 and 204.5 ms. The median was 247.3 ms. Those repeats checked live Steam versions, verified installed files and prepared the mod order. No downloads were needed.

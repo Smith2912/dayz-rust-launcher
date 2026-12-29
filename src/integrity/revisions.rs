@@ -159,18 +159,20 @@ impl VerifiedDb {
         if force {
             return None;
         }
-        if !self.manifests.contains_key(&manifest) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.manifests.entry(manifest) {
             // One-time read fallback from legacy per-manifest JSON (`verified-v1/{mid}.json`).
             if let Some(legacy) = crate::gui::session::path(&format!("verified-v1/{manifest}.json"))
                 .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice::<std::collections::HashMap<String, Revision>>(&b).ok())
+                .and_then(|b| {
+                    serde_json::from_slice::<std::collections::HashMap<String, Revision>>(&b).ok()
+                })
             {
                 let mut map =
                     FxHashMap::with_capacity_and_hasher(legacy.len(), Default::default());
                 for (k, v) in legacy {
                     map.insert(k, v);
                 }
-                self.manifests.insert(manifest, map);
+                e.insert(map);
                 self.dirty = true;
             }
         }

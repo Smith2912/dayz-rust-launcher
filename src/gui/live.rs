@@ -59,6 +59,7 @@ pub(super) struct Refresh {
 }
 
 impl Refresh {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Client,
         list: ServerList,

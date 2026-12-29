@@ -97,11 +97,8 @@ pub fn sanitize_line(line: &str) -> String {
                 continue;
             }
             let end = user_start + user_len;
-            let replacement = if sep == '\\' {
-                "%USERPROFILE%"
-            } else {
-                "%USERPROFILE%"
-            };
+            let _ = sep;
+            let replacement = "%USERPROFILE%";
             out.replace_range(drive_start..end, replacement);
             return sanitize_remaining_users(out);
         }
@@ -310,9 +307,9 @@ fn collect_lines_with_context(
     let mut included = std::collections::BTreeSet::new();
     for idx in start_hits {
         let end = (idx + 1 + after).min(lines.len());
-        for j in idx..end {
+        for (j, line) in lines.iter().enumerate().take(end).skip(idx) {
             if included.insert(j) {
-                let s = sanitize_line(lines[j]);
+                let s = sanitize_line(line);
                 if !s.is_empty() {
                     out.push(s);
                 }
@@ -326,6 +323,7 @@ fn collect_lines(text: Option<&str>, pred: impl Fn(&str) -> bool) -> Vec<String>
     collect_lines_with_context(text, 0, pred)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn analyze_logs(
     exit_code: Option<i32>,
     be_events: &[(BattlEyeStatusCode, Option<String>)],

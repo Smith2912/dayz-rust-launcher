@@ -38,7 +38,7 @@ pub(super) struct Report {
 }
 pub(super) fn verify(server: &Key, raw: Vec<u8>, at: u64) -> Option<Report> {
     if !(HEADER + AUTH + 8..=MAX_FRAME).contains(&raw.len())
-        || raw.len() % 8 != 0
+        || !raw.len().is_multiple_of(8)
         || &raw[..8] != MAGIC
         || raw[8..40] != *server
     {
@@ -93,7 +93,7 @@ impl Votes {
     }
     pub fn decode(server: &Key, bytes: &[u8], at: u64) -> Option<Self> {
         // An agreeing pair always has two equally sized messages.
-        if bytes.len() > MAX_FRAME * 2 || bytes.len() % 2 != 0 {
+        if bytes.len() > MAX_FRAME * 2 || !bytes.len().is_multiple_of(2) {
             return None;
         }
         let (a, b) = bytes.split_at(bytes.len() / 2);

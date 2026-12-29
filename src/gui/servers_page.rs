@@ -128,66 +128,6 @@ fn a2s_once(ip: &str, port: u16) -> Option<Info> {
     parse_info(&buf[..n], t0.elapsed().as_millis() as u32)
 }
 
-#[cfg(test)]
-mod detail_tests {
-    use super::*;
-    const REPLY: &[u8] =
-        b"\xff\xff\xff\xffI\x11Test server\0Livonia\0dayz\0DayZ\0\x34\x12\x07\x3c\0";
-    #[test]
-    fn validate_direct_connection() {
-        assert_eq!(address("127.0.0.1", ""), Some(("127.0.0.1".into(), 2302)));
-        assert_eq!(address("127.0.0.1:4502", "2302").unwrap().1, 4502);
-        assert_eq!(
-            direct_address("127.0.0.1:2302/27016", ""),
-            Some(("127.0.0.1".into(), 2302, Some(27016)))
-        );
-        assert!(direct_address("127.0.0.1/0", "2302").is_none());
-        for bad in [
-            "-mod=@foo",
-            "127.0.0.1:0",
-            "0.0.0.0",
-            "127.0.0.1:65536",
-            "127.0.0.1 -server",
-        ] {
-            assert!(address(bad, "2302").is_none())
-        }
-    }
-    #[test]
-    fn truncated_fields_never_become_counts() {
-        for n in 0..REPLY.len() - 1 {
-            assert!(parse_info(&REPLY[..n], 0).is_none());
-        }
-        assert_eq!(
-            parse_info(REPLY, 42),
-            Some(("Test server".into(), "Livonia".into(), 7, 60, 42))
-        );
-    }
-    #[test]
-    fn local_browser_challenge_round_trip() {
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let port = server.local_addr().unwrap().port();
-        let worker = std::thread::spawn(move || {
-            let mut buf = [0; 64];
-            let (n, peer) = server.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\0");
-            server.send_to(b"\xff\xff\xff\xffAABCD", peer).unwrap();
-            let (n, reply_peer) = server.recv_from(&mut buf).unwrap();
-            assert_eq!(reply_peer, peer);
-            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\0ABCD");
-            server.send_to(REPLY, peer).unwrap();
-        });
-        let reply = a2s_once("127.0.0.1", port).unwrap();
-        worker.join().unwrap();
-        assert_eq!(
-            (reply.0, reply.1, reply.2, reply.3),
-            ("Test server".into(), "Livonia".into(), 7, 60)
-        );
-    }
-}
-
 fn ping_color(ping: u32) -> egui::Color32 {
     match ping {
         0..=100 => egui::Color32::from_rgb(0x00, 0xFF, 0xAA),
@@ -2283,4 +2223,64 @@ pub fn kick_detail_fetch(app: &LauncherApp) {
         app.tx.clone(),
         Some(app.ui_context.clone()),
     );
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+    const REPLY: &[u8] =
+        b"\xff\xff\xff\xffI\x11Test server\0Livonia\0dayz\0DayZ\0\x34\x12\x07\x3c\0";
+    #[test]
+    fn validate_direct_connection() {
+        assert_eq!(address("127.0.0.1", ""), Some(("127.0.0.1".into(), 2302)));
+        assert_eq!(address("127.0.0.1:4502", "2302").unwrap().1, 4502);
+        assert_eq!(
+            direct_address("127.0.0.1:2302/27016", ""),
+            Some(("127.0.0.1".into(), 2302, Some(27016)))
+        );
+        assert!(direct_address("127.0.0.1/0", "2302").is_none());
+        for bad in [
+            "-mod=@foo",
+            "127.0.0.1:0",
+            "0.0.0.0",
+            "127.0.0.1:65536",
+            "127.0.0.1 -server",
+        ] {
+            assert!(address(bad, "2302").is_none())
+        }
+    }
+    #[test]
+    fn truncated_fields_never_become_counts() {
+        for n in 0..REPLY.len() - 1 {
+            assert!(parse_info(&REPLY[..n], 0).is_none());
+        }
+        assert_eq!(
+            parse_info(REPLY, 42),
+            Some(("Test server".into(), "Livonia".into(), 7, 60, 42))
+        );
+    }
+    #[test]
+    fn local_browser_challenge_round_trip() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            let mut buf = [0; 64];
+            let (n, peer) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\0");
+            server.send_to(b"\xff\xff\xff\xffAABCD", peer).unwrap();
+            let (n, reply_peer) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(reply_peer, peer);
+            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\0ABCD");
+            server.send_to(REPLY, peer).unwrap();
+        });
+        let reply = a2s_once("127.0.0.1", port).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            (reply.0, reply.1, reply.2, reply.3),
+            ("Test server".into(), "Livonia".into(), 7, 60)
+        );
+    }
 }

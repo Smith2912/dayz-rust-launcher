@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a problem with DayZ Rust Launcher
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any Steam IDs, server passwords, or private local paths before posting.
+  - type: input
+    id: version
+    attributes:
+      label: Launcher version
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: input
+    id: dayz_version
+    attributes:
+      label: DayZ version
+      placeholder: "1.30.164484"
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened and how to reproduce it
+      placeholder: Describe the steps you took, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics / log lines
+      description: Use Options -> Copy diagnostics or copy relevant redacted lines from Ctrl+Shift+L.
+    validations:
+      required: false

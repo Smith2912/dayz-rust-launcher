@@ -91,20 +91,6 @@ fn read_status() -> Option<&'static str> {
     }
     Some("Mods are up-to-date - Steam is online")
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn last_transition_wins() {
-        assert_eq!(
-            logged_in("[Logged On, 4]\n[Logged Off, 0]\nOther"),
-            Some(false)
-        );
-        assert_eq!(logged_in("[Logged Off, 0]\n[Logged On, 4]"), Some(true));
-        assert_eq!(logged_in(""), None);
-    }
-}
-
 pub fn game_version(path: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
@@ -141,5 +127,19 @@ pub fn game_version(path: &std::path::Path) -> Option<String> {
             b >> 16,
             b & 65535
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn last_transition_wins() {
+        assert_eq!(
+            logged_in("[Logged On, 4]\n[Logged Off, 0]\nOther"),
+            Some(false)
+        );
+        assert_eq!(logged_in("[Logged Off, 0]\n[Logged On, 4]"), Some(true));
+        assert_eq!(logged_in(""), None);
     }
 }

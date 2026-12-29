@@ -9,6 +9,7 @@ mod cleaner;
 mod diagnostics;
 mod executor;
 mod gui;
+mod instance;
 mod locator;
 mod integrity;
 mod mod_graph;
@@ -21,6 +22,7 @@ mod params;
 mod presets;
 mod profiles;
 mod settings;
+mod updates;
 mod winproc;
 
 use std::sync::mpsc;
@@ -107,6 +109,27 @@ fn run() -> anyhow::Result<()> {
         return headless_run(&executor, &args, use_be);
     }
 
+    #[cfg(debug_assertions)]
+    let allow_single_instance = std::env::var_os("DAYZ_UI_CAPTURE").is_none();
+    #[cfg(not(debug_assertions))]
+    let allow_single_instance = true;
+
+    let instance_guard = if allow_single_instance {
+        match instance::acquire(cmd.connect_uri.as_ref()) {
+            instance::AcquireResult::Primary(guard) => Some(guard),
+            instance::AcquireResult::ForwardedToExisting => {
+                tracing::info!("Forwarded launch to existing instance");
+                return Ok(());
+            }
+            instance::AcquireResult::ExistingUnreachable => {
+                tracing::warn!("Existing instance mutex present but IPC pipe unreachable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let views = if cmd.safe_mode {
         gui::initial_views(true)
     } else {
@@ -132,7 +155,7 @@ fn run() -> anyhow::Result<()> {
     eframe::run_native(
         "DayZ Launcher",
         options,
-        Box::new(move |cc| Box::new(gui::LauncherApp::new(cc, &cmd, paths, views))),
+        Box::new(move |cc| Box::new(gui::LauncherApp::new(cc, &cmd, paths, views, instance_guard))),
     )
     .map_err(|e| anyhow::anyhow!("gui failed: {e}"))
 }

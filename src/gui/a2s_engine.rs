@@ -1142,7 +1142,7 @@ mod tests {
             server.send_to(b"\xff\xff\xff\xffA1234", peer).unwrap();
             let (n, peer2) = server.recv_from(&mut buf).unwrap();
             assert_eq!(peer, peer2);
-            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\01234");
+            assert_eq!(&buf[..n], b"\xff\xff\xff\xffTSource Engine Query\x001234");
             let mut pkt = Vec::new();
             pkt.extend_from_slice(b"\xff\xff\xff\xffI\x11Local Mock\0enoch\0dayz\0DayZ\0");
             pkt.extend_from_slice(&0u16.to_le_bytes());

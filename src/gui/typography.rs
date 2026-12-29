@@ -1,7 +1,7 @@
 //! DirectWrite display metrics for the launcher's grid-aligned Windows text.
 //! Shares one DirectWrite factory/collection, uses O(1) flat Latin-1 glyph lookup
 //! + FxHashMap kerning, and persists our own rasterized Arial atlas in
-//! `%LOCALAPPDATA%\dayz-launcher-rs\font-cache-v1.bin` keyed on font metadata.
+//!   `%LOCALAPPDATA%\dayz-launcher-rs\font-cache-v1.bin` keyed on font metadata.
 use super::*;
 use crate::bincache;
 use rustc_hash::FxHashMap;

@@ -157,25 +157,6 @@ fn download_news(pages: u32) -> Result<NewsCache, String> {
     Ok(cache)
 }
 
-#[cfg(test)]
-mod integration {
-    #[test]
-    #[ignore = "Read-only request to the live DayZ launcher news service"]
-    fn live_news() {
-        let cache = super::download_news(2).unwrap();
-        println!("Downloaded {} articles", cache.posts.len());
-        assert!(cache.posts.len() > 10);
-        assert!(cache
-            .posts
-            .iter()
-            .all(|p| p.title.as_ref().is_some_and(|t| !t.is_empty())));
-        assert!(cache
-            .posts
-            .iter()
-            .any(|p| p.content.as_ref().is_some_and(|t| !t.is_empty())));
-    }
-}
-
 fn chrono_like_now() -> String {
     // ISO-8601 UTC, matches NewsCacheData.DateWritten closely enough.
     let secs = std::time::SystemTime::now()
@@ -200,4 +181,23 @@ fn chrono_like_now() -> String {
         (tod % 3600) / 60,
         tod % 60
     )
+}
+
+#[cfg(test)]
+mod integration {
+    #[test]
+    #[ignore = "Read-only request to the live DayZ launcher news service"]
+    fn live_news() {
+        let cache = super::download_news(2).unwrap();
+        println!("Downloaded {} articles", cache.posts.len());
+        assert!(cache.posts.len() > 10);
+        assert!(cache
+            .posts
+            .iter()
+            .all(|p| p.title.as_ref().is_some_and(|t| !t.is_empty())));
+        assert!(cache
+            .posts
+            .iter()
+            .any(|p| p.content.as_ref().is_some_and(|t| !t.is_empty())));
+    }
 }

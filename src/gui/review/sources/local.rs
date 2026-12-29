@@ -134,7 +134,7 @@ fn command_ids(line: &str, row: &ServerRow) -> Option<Vec<u64>> {
         .filter_map(|flag| line.find(flag))
         .min()?;
     let line = &line[start - usize::from(line[..start].ends_with('"'))..];
-    if line.matches('"').count() % 2 != 0 {
+    if !line.matches('"').count().is_multiple_of(2) {
         return None;
     }
     let mut words = line.split('"').enumerate().flat_map(|(i, part)| {

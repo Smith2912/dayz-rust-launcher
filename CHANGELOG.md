@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to **DayZ Rust Launcher** are documented here.
+
+## v0.6.0 — Core Hardening & Foundation
+
+### Highlights
+- **Multi-drive Steam library discovery:** Automatically finds DayZ across all configured Steam libraries via `libraryfolders.vdf` (modern and legacy formats), Steam registry roots (`HKLM`, `WOW6432Node`, `HKCU`), common drive letters (`C:`–`G:`), and an optional `DAYZ_GAME_DIR` environment override.
+- **Single-instance & live `dayz://` forwarding:** Opening a second launcher window or clicking a `dayz://connect/IP:PORT` link while the launcher is already running restores the existing window and routes the validated join link straight into Join Review over a session-scoped Windows named pipe.
+- **Opt-in GitHub update checker & support tools:** New **Options → Updates & Support** section with a manual **Check for updates** button (strictly opt-in, URL-validated, never auto-downloads), **Open data folder**, and **Copy diagnostics** (redacted summary excluding Steam IDs and local paths).
+- **Hardened codebase & CI:** Eliminated all `cargo clippy --all-targets -- -D warnings` lints, removed non-test `.unwrap()` calls in shell/font/texture/preferences paths, switched preference saves to atomic writes, and added GitHub Actions CI plus bug/feature issue templates.
+
+## v0.5.0 — System Tweaker & Server Owner Ecosystem
+- Per-server mod-update diffs (`added`, `removed`, `updated`, `reordered`) in Join Review against the last confirmed join or verified snapshot.
+- Launch & CPU performance profiles (`launch-profiles-v1.json`) with optional preset links, appended `FIELDS[15..20]` (`cpuCount`, `noSplash`, `skipIntro`, `noborder`, `malloc`), and one-click Quick Tweaks (`High FPS`, `Fast Borderless`, `Creator / Modding`).
+- Rich verified server cards (`tagline`, `discord`, `website`, `wipeSchedule`, `lastWipe`, `nextWipe`, `rules`) in user-pinned HTTPS manifests (`schema: 1`), `Publish-DayZMods.ps1` flags, and `SERVER-MANIFEST.md`.
+
+## v0.4.0 — Power-User Mod & Disk Manager
+- Shareable compact modpack codes (`DZPACK1:...`) preserving exact load order.
+- Live Workshop download progress bars, MB/s speed, and ETA inside **Mods** and the footer.
+- Offline PBO `sreV` / `\x00raP` / `config.cpp` dependency, load-order, and conflict detector with one-click fixes.
+- Opt-in Workshop Disk Cleaner showing per-mod GB, leftover folders, and two-step safe cleanup.
+
+## v0.3.0 — Smart Server Intelligence & Zero-Friction Join
+- Steam Friends-on-server radar (zero network, never writes friend IDs or names to disk).
+- Structured tag & fuzzy search across ~10,000 servers (`map:`, `ping:`, `1pp`/`3pp`, `modded`, `friend`, acronyms).
+- Private personal server notes and passive local population-history sparklines.
+- Automatic post-crash / kick RPT & BattlEye diagnostic analyzer with one-click mod repair.
+- Opt-in `dayz://` HKCU protocol registration (no admin prompt) and single-server open-slot watcher.
+
+## v0.2.0 — Ultra-Performance Pass
+- Custom 16-socket non-blocking UDP A2S engine (`Safe`, `Fast`, `Ludicrous`) with pipelined Official RSA verification.
+- SHA-NI accelerated bulk Workshop hashing (`~4.18 GB/s` cold NVMe) with overlapped USN revision checks.
+- Binary caches (`official-v2.bin`, `community-v2.bin`, `verified-v2.bin`, `font-cache-v1.bin`).
+- Direct Win32 process helpers replacing `sysinfo`, decoupled startup, and optional Performance HUD (`Ctrl+Shift+P`).
+
+## v0.1.0 — Initial Public Release
+- One-click server join with live requirements checks, BattlEye handoff, Workshop verification/repair, and non-destructive mod presets.
+- Overflow/incomplete server mod-list recovery (local history, logs, presets, opt-in peer discovery, pinned owner manifests).
+- Custom executable/window/tray icon and runtime loading of installed DayZ launcher theme images.

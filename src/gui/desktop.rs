@@ -20,6 +20,14 @@ impl Desktop {
         });
         Self { hwnd, tray: None }
     }
+    pub fn restore_and_focus(&self) {
+        if let Some(handle) = self.hwnd {
+            unsafe {
+                let _ = ShowWindow(HWND(handle), SW_RESTORE);
+                let _ = SetForegroundWindow(HWND(handle));
+            }
+        }
+    }
     pub fn alert_slot_open(&self, focus: bool) {
         #[link(name = "user32")]
         extern "system" {

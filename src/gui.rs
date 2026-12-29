@@ -123,9 +123,13 @@ impl Icons {
     }
 }
 
+type DeferredFonts = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 enum GuiEvent {
     Be(BeEvent),
     Log(String),
+    Ipc(crate::instance::IpcCommand),
+    UpdateChecked(crate::updates::UpdateCheck),
     ArtReady(Vec<(&'static str, egui::ColorImage)>),
     FontsReady(Option<Vec<u8>>, Option<Vec<u8>>),
     BootstrapReady(Box<BootstrapData>),
@@ -169,7 +173,11 @@ pub struct LauncherApp {
     startup_logged: bool,
     bootstrap_done: bool,
     art_done: bool,
-    deferred_fonts: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    deferred_fonts: Option<DeferredFonts>,
+    _instance: Option<crate::instance::InstanceGuard>,
+    pub(super) update_checking: bool,
+    pub(super) update_status: Option<crate::updates::UpdateCheck>,
+    pub(super) support_notice: Option<String>,
     pub(super) icons: Icons,
     cmd_args: Vec<String>,
     cmd_use_be: bool,
@@ -278,9 +286,15 @@ fn texture(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> egui::Textu
         let fallback = egui::ColorImage::new([1, 1], Color32::TRANSPARENT);
         return ctx.load_texture(name, fallback, egui::TextureOptions::NEAREST);
     }
-    let image = image::load_from_memory(bytes)
-        .unwrap_or_else(|_| image::load_from_memory(include_bytes!("../assets/icon.png")).unwrap())
-        .to_rgba8();
+    let image = match image::load_from_memory(bytes)
+        .or_else(|_| image::load_from_memory(include_bytes!("../assets/icon.png")))
+    {
+        Ok(img) => img.to_rgba8(),
+        Err(_) => {
+            let fallback = egui::ColorImage::new([1, 1], Color32::TRANSPARENT);
+            return ctx.load_texture(name, fallback, egui::TextureOptions::NEAREST);
+        }
+    };
     let pixels = egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
@@ -361,11 +375,9 @@ fn apply_system_fonts(
         fonts
             .font_data
             .insert("Arial".into(), egui::FontData::from_owned(bytes));
-        fonts
-            .families
-            .get_mut(&egui::FontFamily::Proportional)
-            .unwrap()
-            .insert(0, "Arial".into());
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            fam.insert(0, "Arial".into());
+        }
     }
     let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
     if let Some(bytes) = bold_bytes {
@@ -386,6 +398,7 @@ impl LauncherApp {
         cmd: &crate::params::CommandParameters,
         paths: GamePaths,
         mut views: pages::Views,
+        instance_guard: Option<crate::instance::InstanceGuard>,
     ) -> Self {
         apply_theme(&cc.egui_ctx);
         // Keep the fixed rails and the server toolbar usable when resizing.
@@ -436,6 +449,10 @@ impl LauncherApp {
             bootstrap_done: false,
             art_done: false,
             deferred_fonts: None,
+            _instance: instance_guard,
+            update_checking: false,
+            update_status: None,
+            support_notice: None,
             icons: Icons::default(),
             cmd_args: cmd_args.clone(),
             cmd_use_be: cmd.use_battl_eye,
@@ -635,6 +652,14 @@ impl LauncherApp {
                     ctx.request_repaint();
                 })
                 .ok();
+        }
+        if let Some(guard) = &app._instance {
+            let tx_ipc = tx.clone();
+            let ctx_ipc = cc.egui_ctx.clone();
+            guard.spawn_listener(move |cmd| {
+                let _ = tx_ipc.send(GuiEvent::Ipc(cmd));
+                ctx_ipc.request_repaint();
+            });
         }
         app.preload_servers();
         app
@@ -1885,6 +1910,23 @@ impl LauncherApp {
                     self.push_log(format!("news fetch failed: {e}"));
                     let cached = self.news.as_ref().map_or(0, |c| c.posts.len());
                     self.news_page_idx = self.news_page_idx.min(cached.div_ceil(10).max(1) as u32);
+                }
+                GuiEvent::Ipc(cmd) => {
+                    self.desktop.restore_and_focus();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if let crate::instance::IpcCommand::Connect(uri) = cmd {
+                        self.push_log(format!(
+                            "Received dayz:// link for {}:{}",
+                            uri.ip, uri.port
+                        ));
+                        self.page = Page::Servers;
+                        self.pending_uri = Some(uri);
+                    }
+                }
+                GuiEvent::UpdateChecked(status) => {
+                    self.update_checking = false;
+                    self.update_status = Some(status);
                 }
                 GuiEvent::ServerDetail(ip, port, name, map, players, max, ping) => {
                     if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
