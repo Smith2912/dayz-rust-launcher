@@ -106,6 +106,7 @@ fn write_bmp_24(path: &Path, width: u32, height: u32, rgb: &[u8]) -> std::io::Re
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());

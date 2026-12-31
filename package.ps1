@@ -45,18 +45,40 @@ try {
     $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 
     if ($iscc) {
-        $buildOutRoot = Join-Path $PSScriptRoot 'target\release\build'
-        $assetsDir = Get-ChildItem -Path $buildOutRoot -Directory -Filter 'dayz-launcher-rs-*' -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName 'out' } |
-            Where-Object {
-                (Test-Path -LiteralPath (Join-Path $_ 'launcher.ico')) -and
-                (Test-Path -LiteralPath (Join-Path $_ 'wizard_banner.bmp')) -and
-                (Test-Path -LiteralPath (Join-Path $_ 'wizard_small.bmp'))
-            } |
-            Sort-Object { (Get-Item -LiteralPath (Join-Path $_ 'wizard_banner.bmp')).LastWriteTimeUtc } -Descending |
-            Select-Object -First 1
-        if (-not $assetsDir) {
-            throw "Could not locate build.rs installer assets (launcher.ico, wizard_banner.bmp, wizard_small.bmp)."
+        function Get-BuildAssetsDir {
+            $outDir = $null
+            & cargo build --locked --release --bin dayz-launcher-rs --message-format=json | ForEach-Object {
+                $line = $_ | ConvertFrom-Json
+                if ($line.reason -eq 'build-script-executed' -and $line.package_id -match 'dayz-launcher-rs') {
+                    $outDir = $line.out_dir
+                }
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "Cargo build metadata query failed (exit $LASTEXITCODE)."
+            }
+            return $outDir
+        }
+
+        function Test-InstallerAssets([string]$Dir) {
+            return $Dir -and
+                (Test-Path -LiteralPath (Join-Path $Dir 'launcher.ico')) -and
+                (Test-Path -LiteralPath (Join-Path $Dir 'wizard_banner.bmp')) -and
+                (Test-Path -LiteralPath (Join-Path $Dir 'wizard_small.bmp'))
+        }
+
+        $assetsDir = Get-BuildAssetsDir
+        if (-not (Test-InstallerAssets $assetsDir)) {
+            Write-Warning "Installer assets missing in '$assetsDir'; touching build.rs to regenerate."
+            (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'build.rs')).LastWriteTimeUtc = [DateTime]::UtcNow
+            $assetsDir = Get-BuildAssetsDir
+        }
+        if (-not (Test-InstallerAssets $assetsDir)) {
+            $listing = if ($assetsDir -and (Test-Path -LiteralPath $assetsDir)) {
+                (Get-ChildItem -LiteralPath $assetsDir | Select-Object -ExpandProperty Name) -join ', '
+            } else {
+                '<missing directory>'
+            }
+            throw "Could not locate build.rs installer assets (launcher.ico, wizard_banner.bmp, wizard_small.bmp) in '$assetsDir' (contents: $listing)."
         }
 
         $issPath = Join-Path $PSScriptRoot 'installer\DayZLauncher.iss'
