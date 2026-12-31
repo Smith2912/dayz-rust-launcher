@@ -1579,9 +1579,22 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         let cy=top+58.+32.*i as f32;
                         if cy+16.<ui.clip_rect().top(){continue}
                         if cy-16.>ui.clip_rect().bottom(){break}
+                        let live_state = item.id.and_then(|id| {
+                            app.steam
+                                .client
+                                .as_ref()
+                                .map(|c| c.ugc().item_state(steamworks::PublishedFileId(id)))
+                        });
+                        let is_downloading = item.id.is_some_and(|id| app.steam.busy(id))
+                            || live_state.is_some_and(|st| {
+                                st.intersects(
+                                    steamworks::ItemState::DOWNLOADING
+                                        | steamworks::ItemState::DOWNLOAD_PENDING,
+                                )
+                            });
                         let mod_size = item
                             .id
-                            .filter(|id| missing.contains(id) && !app.steam.busy(*id))
+                            .filter(|id| missing.contains(id) && !is_downloading)
                             .and_then(|id| {
                                 app.review
                                     .estimate
@@ -1596,13 +1609,20 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                             {
                                 "Unverified".to_owned()
                             }
-                            Some(id) if app.steam.busy(id) => "Downloading…".to_owned(),
+                            Some(_) if is_downloading => "Downloading…".to_owned(),
                             Some(id) if missing.contains(&id) => match mod_size {
                                 Some(sz) => {
                                     format!("Not installed ({})", super::downloads::format_bytes(sz))
                                 }
                                 None => "Not installed".to_owned(),
                             },
+                            Some(_)
+                                if live_state.is_some_and(|st| {
+                                    st.contains(steamworks::ItemState::NEEDS_UPDATE)
+                                }) =>
+                            {
+                                "Update available".to_owned()
+                            }
                             _ => "Installed".to_owned(),
                         };
                         let pill_kind = item.id.and_then(|id| {
@@ -1634,7 +1654,13 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                             ui.painter().display_text(pr.center() - vec2(0., 0.5), Align2::CENTER_CENTER, plabel, FontId::proportional(10.5), WHITE);
                         }
                         let state_font = if mod_size.is_some() { 12.5 } else { 14. };
-                        let state_col = if state == "Installed" { TEXT } else { RED_HOVER };
+                        let state_col = if state == "Installed" {
+                            TEXT
+                        } else if state == "Update available" || state == "Downloading…" {
+                            Color32::from_rgb(0xE0, 0xA8, 0x2E)
+                        } else {
+                            RED_HOVER
+                        };
                         text(ui, state_x, cy, state, state_font, state_col);
                         if let Some(id)=item.id{
                             if button(ui,rect(r.right()-90.,cy-13.,82.,26.),"Workshop",false){super::pages::steam_link(ui,app,&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));}

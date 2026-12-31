@@ -197,6 +197,7 @@ pub struct LauncherApp {
     steam_deferred: bool,
     prerefresh_done: bool,
     startup_logged: bool,
+    base_warmup_started: bool,
     bootstrap_done: bool,
     art_done: bool,
     deferred_fonts: Option<DeferredFonts>,
@@ -212,6 +213,7 @@ pub struct LauncherApp {
     capture_mode: bool,
     pending_join: Option<(ServerRow, Option<review::Requirements>)>,
     preparing: Option<crate::preflight::Job>,
+    warmup: crate::warmup::WarmupController,
     mod_watch: mods_page::FolderWatch,
     steam: steam::Steam,
     desktop: desktop::Desktop,
@@ -522,6 +524,7 @@ impl LauncherApp {
             steam_deferred: !offline,
             prerefresh_done: offline || safe_mode,
             startup_logged: false,
+            base_warmup_started: false,
             bootstrap_done: false,
             art_done: false,
             deferred_fonts: None,
@@ -536,6 +539,7 @@ impl LauncherApp {
             safe_mode,
             pending_join: None,
             preparing: None,
+            warmup: crate::warmup::WarmupController::default(),
             mod_watch: Default::default(),
             steam: steam::Steam::default(),
             desktop: desktop::Desktop::new(cc),
@@ -1068,6 +1072,7 @@ impl eframe::App for LauncherApp {
     }
     #[cfg(feature = "glow-backend")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.warmup.cancel();
         self.stop_local_server(true);
         self.park_servers();
         self.steam.save_partial_lists();
@@ -1082,6 +1087,7 @@ impl eframe::App for LauncherApp {
     }
     #[cfg(not(feature = "glow-backend"))]
     fn on_exit(&mut self) {
+        self.warmup.cancel();
         self.stop_local_server(true);
         self.park_servers();
         self.steam.save_partial_lists();
@@ -1117,6 +1123,9 @@ impl eframe::App for LauncherApp {
             tracing::info!("steam.connect took {:?}", t.elapsed());
             crate::perf::mark(&crate::perf::STEAM_INIT_MS);
             self.update_ownership();
+            if self.bootstrap_done {
+                mods_page::merge_steam_workshop(self);
+            }
             if let Some(client) = self.steam.client.clone() {
                 if self.friends.poll(&client, true) {
                     self.browser.bump_rev();
@@ -1216,6 +1225,15 @@ impl eframe::App for LauncherApp {
             let summary = crate::perf::startup_summary();
             tracing::info!("{summary}");
             self.push_log(summary);
+        }
+        if self.startup_logged
+            && !self.base_warmup_started
+            && self.views.fast_join
+            && !self.safe_mode
+            && !self.offline()
+        {
+            self.base_warmup_started = true;
+            self.warmup.prewarm_base_game_async(self.paths.game_dir.clone());
         }
         if self.page == Page::Mods
             && self.preparing.is_none()
@@ -1891,6 +1909,7 @@ impl LauncherApp {
         );
         chevron(ui, menu.center(), false, Color32::WHITE);
         if response.clicked() && self.preparing.is_some() {
+            self.warmup.cancel();
             self.preparing = None;
             self.running = false;
             self.pending_join = None;
@@ -1993,6 +2012,12 @@ impl LauncherApp {
                 Ok(v) => v,
                 Err(e) => return self.fail(e.to_string()),
             };
+        if self.views.fast_join && server.is_some() && !self.safe_mode {
+            crate::params::apply_fast_join_flags(
+                &mut params,
+                crate::profiles::recommended_cpu_count(),
+            );
+        }
         if let (Some(req), Some((host, port))) = (setup, server) {
             // Do not carry another server's password from raw arguments or -par.
             params.retain(|arg| {
@@ -2056,10 +2081,13 @@ impl LauncherApp {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(_) => Err("Mod verification worker stopped unexpectedly.".into()),
         };
+        let job_elapsed = job.elapsed();
         self.preparing = None;
         self.running = false;
+        let game_already_running =
+            job_elapsed >= Duration::from_millis(250) && !executor::find_game_processes().is_empty();
         match result {
-            Ok(ready) if executor::find_game_processes().is_empty() => {
+            Ok(ready) if !game_already_running => {
                 if let Some((row, selected)) = &mut self.pending_join {
                     if let Some(req) = selected.as_ref() {
                         if ready.workshop_order.as_ref().is_some_and(|ids| {
@@ -2077,6 +2105,23 @@ impl LauncherApp {
                     }
                 }
                 mods_page::apply_downloads(&mut self.mod_list, &ready.folders);
+                if self.views.fast_join && !self.safe_mode && !self.offline() {
+                    let ordered_folders: Vec<std::path::PathBuf> = ready
+                        .workshop_order
+                        .as_ref()
+                        .map(|order| {
+                            order
+                                .iter()
+                                .filter_map(|id| ready.folders.get(id))
+                                .map(std::path::PathBuf::from)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            ready.folders.values().map(std::path::PathBuf::from).collect()
+                        });
+                    self.warmup
+                        .prewarm_async(self.paths.game_dir.clone(), ordered_folders);
+                }
                 self.start_verified(ready.args);
             }
             other => {
@@ -2100,12 +2145,12 @@ impl LauncherApp {
         self.push_log(format!("Launching game (BE={use_be})"));
         self.watcher.stop();
         self.session_be_events.clear();
-        self.save_session();
         self.running = true;
         self.be_status = "starting".into();
         let paths = self.paths.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || launch_worker(paths, params, use_be, tx));
+        self.save_session();
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -2152,10 +2197,20 @@ impl LauncherApp {
                             .unwrap_or_default();
                         if let Ok(req) = &result {
                             if req.ready() && !self.offline() {
+                                crate::integrity::prewarm_db();
+                                mods_page::merge_steam_workshop(self);
                                 if let Some(client) = &self.steam.client {
                                     let ids: Vec<u64> =
                                         req.items.iter().filter_map(|m| m.id).collect();
+                                    let warmup_ids = ids.clone();
                                     crate::preflight::prewarm_versions(client, ids);
+                                    if self.views.fast_join && !self.safe_mode {
+                                        self.warmup.prewarm_workshop_async(
+                                            self.paths.game_dir.clone(),
+                                            client.clone(),
+                                            warmup_ids,
+                                        );
+                                    }
                                 }
                                 let missing_ids: Vec<u64> =
                                     self.missing(req).into_iter().collect();
@@ -2306,6 +2361,12 @@ impl LauncherApp {
                         self.views.params.set_command(true);
                     }
                     self.bootstrap_done = true;
+                    if !self.offline() {
+                        crate::integrity::prewarm_db();
+                    }
+                    if self.steam.client.is_some() {
+                        mods_page::merge_steam_workshop(self);
+                    }
                     let paths: Vec<String> = self.mod_list.iter().map(|m| m.path.clone()).collect();
                     let game = self.paths.game_dir.clone();
                     let tx_s = self.tx.clone();

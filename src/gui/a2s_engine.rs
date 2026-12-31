@@ -360,20 +360,25 @@ fn read_cstr<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(s)
 }
 
-pub(super) fn parse_a2s_info(packet: &[u8], ip_u32: u32, query_port: u16, ping_ms: u32) -> Option<ServerRow> {
+fn parse_a2s_info_parts(
+    packet: &[u8],
+    ip_u32: u32,
+    query_port: u16,
+    ping_ms: u32,
+) -> Result<ServerRow, &'static str> {
     if packet.len() < 20 || !packet.starts_with(b"\xff\xff\xff\xffI") {
-        return None;
+        return Err("Invalid server response.");
     }
     let mut pos = 6; // skip 4-byte header + 'I' + protocol byte
-    let name_b = read_cstr(packet, &mut pos)?;
-    let map_b = read_cstr(packet, &mut pos)?;
-    let folder_b = read_cstr(packet, &mut pos)?;
-    let _game_b = read_cstr(packet, &mut pos)?;
+    let name_b = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
+    let map_b = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
+    let folder_b = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
+    let _game_b = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
     if !folder_b.eq_ignore_ascii_case(b"dayz") {
-        return None;
+        return Err("The selected endpoint did not identify itself as DayZ.");
     }
     if packet.len() < pos + 9 {
-        return None;
+        return Err("Invalid server response.");
     }
     let appid = u16::from_le_bytes([packet[pos], packet[pos + 1]]);
     let players = packet[pos + 2] as u32;
@@ -384,7 +389,7 @@ pub(super) fn parse_a2s_info(packet: &[u8], ip_u32: u32, query_port: u16, ping_m
     let visibility = packet[pos + 7];
     let _vac = packet[pos + 8];
     pos += 9;
-    let version_b = read_cstr(packet, &mut pos)?;
+    let version_b = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
     let mut conn_port: u16 = 0;
     let mut tags = String::new();
     let mut game_id: Option<u64> = None;
@@ -392,36 +397,33 @@ pub(super) fn parse_a2s_info(packet: &[u8], ip_u32: u32, query_port: u16, ping_m
         pos += 1;
         if edf & 0x80 != 0 {
             if packet.len() < pos + 2 {
-                return None;
+                return Err("Invalid server response.");
             }
             conn_port = u16::from_le_bytes([packet[pos], packet[pos + 1]]);
             pos += 2;
         }
         if edf & 0x10 != 0 {
-            pos = pos.checked_add(8)?;
+            pos = pos.checked_add(8).ok_or("Invalid server response.")?;
         }
         if edf & 0x40 != 0 {
-            pos = pos.checked_add(2)?;
-            let _ = read_cstr(packet, &mut pos)?;
+            pos = pos.checked_add(2).ok_or("Invalid server response.")?;
+            let _ = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
         }
         if edf & 0x20 != 0 {
-            let t = read_cstr(packet, &mut pos)?;
+            let t = read_cstr(packet, &mut pos).ok_or("Invalid server response.")?;
             tags = String::from_utf8_lossy(t).into_owned();
         }
         if edf & 0x01 != 0 {
-            let raw = packet.get(pos..pos + 8)?;
-            game_id = Some(u64::from_le_bytes(raw.try_into().ok()?));
+            let raw = packet.get(pos..pos + 8).ok_or("Invalid server response.")?;
+            game_id = Some(u64::from_le_bytes(raw.try_into().map_err(|_| "Invalid server response.")?));
         }
     }
     if let Some(gid) = game_id {
         if gid != steam::DAYZ as u64 {
-            return None;
+            return Err("The selected endpoint did not identify itself as DayZ.");
         }
     } else if appid != 0 && u32::from(appid) != steam::DAYZ {
-        return None;
-    }
-    if conn_port == 0 {
-        return None;
+        return Err("The selected endpoint did not identify itself as DayZ.");
     }
     let ip = Ipv4Addr::from(ip_u32).to_string();
     let mut row = ServerRow {
@@ -440,7 +442,189 @@ pub(super) fn parse_a2s_info(packet: &[u8], ip_u32: u32, query_port: u16, ping_m
         ..Default::default()
     };
     row.rebuild_index();
-    row.index.has(FLAG_VALID_NAME).then_some(row)
+    Ok(row)
+}
+
+pub(super) fn parse_a2s_info(packet: &[u8], ip_u32: u32, query_port: u16, ping_ms: u32) -> Option<ServerRow> {
+    let row = parse_a2s_info_parts(packet, ip_u32, query_port, ping_ms).ok()?;
+    (row.port != 0 && row.index.has(FLAG_VALID_NAME)).then_some(row)
+}
+
+pub(super) enum DirectQueryError {
+    UnsupportedProtocol,
+    Fatal(String),
+}
+
+/// Pipelined single-socket `A2S_INFO` + `A2S_RULES` query with shared/distinct
+/// challenge handling, out-of-order multi-packet split reassembly, and 400 ms
+/// fast packet-loss retransmission.
+pub(super) fn query_direct(
+    addr: SocketAddrV4,
+    timeout: Duration,
+) -> Result<(ServerRow, Vec<ssq::rules::Rule>), DirectQueryError> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| DirectQueryError::Fatal(e.to_string()))?;
+    let _ = sock.set_recv_buffer_size(256 * 1024);
+    let _ = sock.set_nonblocking(true);
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    sock.bind(&bind_addr.into())
+        .map_err(|e| DirectQueryError::Fatal(e.to_string()))?;
+    let target: SocketAddr = SocketAddr::V4(addr);
+    let target_ip = u32::from(*addr.ip());
+    let target_port = addr.port();
+    let started = Instant::now();
+
+    let send_info = |tok: Option<[u8; 4]>| -> bool {
+        match tok {
+            None => sock.send_to(INFO_REQUEST, &target.into()).is_ok(),
+            Some(c) => {
+                let mut req = [0u8; 29];
+                req[..25].copy_from_slice(INFO_REQUEST);
+                req[25..29].copy_from_slice(&c);
+                sock.send_to(&req, &target.into()).is_ok()
+            }
+        }
+    };
+    let send_rules = |tok: Option<[u8; 4]>| -> bool {
+        match tok {
+            None => sock.send_to(RULES_REQUEST, &target.into()).is_ok(),
+            Some(c) => {
+                let mut req = [0u8; 9];
+                req[..5].copy_from_slice(b"\xff\xff\xff\xffV");
+                req[5..9].copy_from_slice(&c);
+                sock.send_to(&req, &target.into()).is_ok()
+            }
+        }
+    };
+
+    let _ = send_info(None);
+    let _ = send_rules(None);
+    let mut info_sent_at = started;
+    let mut rules_sent_at = started;
+    let mut info_ping: Option<u32> = None;
+    let mut info_row: Option<ServerRow> = None;
+    let mut rules_payload: Option<Vec<u8>> = None;
+    let mut rules_split: Option<SplitReassembly> = None;
+    let mut info_retries = 0u8;
+    let mut rules_retries = 0u8;
+    let mut info_challs = 0u8;
+    let mut rules_challs = 0u8;
+    let mut last_info_tok: Option<[u8; 4]> = None;
+    let mut last_rules_tok: Option<[u8; 4]> = None;
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+
+    while started.elapsed() < timeout {
+        let mut got_any = false;
+        loop {
+            match sock.recv_from(&mut buf) {
+                Ok((n, peer)) => {
+                    got_any = true;
+                    let Some(v4) = peer.as_socket_ipv4() else {
+                        continue;
+                    };
+                    if *v4.ip() != *addr.ip() || v4.port() != target_port {
+                        continue;
+                    }
+                    let packet =
+                        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+                    if n == 9 && packet.starts_with(b"\xff\xff\xff\xffA") {
+                        let tok = [packet[5], packet[6], packet[7], packet[8]];
+                        let now = Instant::now();
+                        if info_row.is_none() && info_challs < 4 && last_info_tok != Some(tok) {
+                            let rtt = info_sent_at.elapsed().as_millis() as u32;
+                            if info_ping.is_none() {
+                                info_ping = Some(rtt);
+                            }
+                            if send_info(Some(tok)) {
+                                info_sent_at = now;
+                                last_info_tok = Some(tok);
+                                info_challs += 1;
+                            }
+                        }
+                        if rules_payload.is_none()
+                            && rules_challs < 4
+                            && last_rules_tok != Some(tok)
+                            && send_rules(Some(tok))
+                        {
+                            rules_sent_at = now;
+                            last_rules_tok = Some(tok);
+                            rules_challs += 1;
+                        }
+                    } else if info_row.is_none() && packet.starts_with(b"\xff\xff\xff\xffI") {
+                        let ping = info_ping.unwrap_or_else(|| info_sent_at.elapsed().as_millis() as u32);
+                        match parse_a2s_info_parts(packet, target_ip, target_port, ping) {
+                            Ok(row) => info_row = Some(row),
+                            Err(msg) => return Err(DirectQueryError::Fatal(msg.into())),
+                        }
+                    } else if rules_payload.is_none() {
+                        if let Some(payload) = normalize_rules_payload(packet) {
+                            rules_payload = Some(payload.to_vec());
+                        } else if let Some(state) = push_split_packet(&mut rules_split, packet) {
+                            match state {
+                                Some(full) => {
+                                    if let Some(payload) = normalize_rules_payload(&full) {
+                                        rules_payload = Some(payload.to_vec());
+                                    } else {
+                                        return Err(DirectQueryError::UnsupportedProtocol);
+                                    }
+                                }
+                                None if packet.len() >= 8
+                                    && i32::from_le_bytes([
+                                        packet[4], packet[5], packet[6], packet[7],
+                                    ]) < 0 =>
+                                {
+                                    return Err(DirectQueryError::UnsupportedProtocol);
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if info_row.is_some() && rules_payload.is_some() {
+                        let row = info_row.take().unwrap();
+                        let payload = rules_payload.take().unwrap();
+                        let rules = ssq::rules::Rule::from_reader(payload.as_slice())
+                            .map_err(|e| DirectQueryError::Fatal(e.to_string()))?;
+                        return Ok((row, rules));
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        let now = Instant::now();
+        if info_row.is_none()
+            && info_retries < 3
+            && now.duration_since(info_sent_at) >= Duration::from_millis(400)
+        {
+            let _ = send_info(None);
+            info_sent_at = now;
+            last_info_tok = None;
+            info_retries += 1;
+        }
+        let rules_wait = if rules_split.is_some() {
+            Duration::from_millis(850)
+        } else {
+            Duration::from_millis(400)
+        };
+        if rules_payload.is_none()
+            && rules_retries < 3
+            && now.duration_since(rules_sent_at) >= rules_wait
+        {
+            let _ = send_rules(None);
+            rules_sent_at = now;
+            last_rules_tok = None;
+            rules_split = None;
+            rules_retries += 1;
+        }
+        if !got_any {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    Err(DirectQueryError::Fatal(
+        "Server did not respond. Check the game and query ports.".into(),
+    ))
 }
 
 fn push_split_packet(split: &mut Option<SplitReassembly>, packet: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -1175,5 +1359,67 @@ mod tests {
         }
         srv.join().unwrap();
         assert!(got_row && got_done);
+    }
+
+    #[test]
+    fn direct_query_handles_challenges_multipacket_rules_and_packet_loss() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.local_addr().unwrap().port());
+        let srv = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let mut dropped_first_info = false;
+            let mut sent_info = false;
+            let mut sent_rules = false;
+            while !sent_info || !sent_rules {
+                let (n, peer) = server.recv_from(&mut buf).unwrap();
+                let pkt = &buf[..n];
+                if pkt == INFO_REQUEST {
+                    if !dropped_first_info {
+                        // Simulate packet loss on the very first A2S_INFO packet.
+                        dropped_first_info = true;
+                        continue;
+                    }
+                    server.send_to(b"\xff\xff\xff\xffA\x11\x22\x33\x44", peer).unwrap();
+                } else if pkt == RULES_REQUEST {
+                    server.send_to(b"\xff\xff\xff\xffA\x55\x66\x77\x88", peer).unwrap();
+                } else if pkt == b"\xff\xff\xff\xffTSource Engine Query\x00\x11\x22\x33\x44" {
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(b"\xff\xff\xff\xffI\x11Direct Mock\0chernarusplus\0dayz\0DayZ\0");
+                    resp.extend_from_slice(&0u16.to_le_bytes());
+                    resp.extend_from_slice(&[12, 60, 0, b'd', b'l', 0, 1]);
+                    resp.extend_from_slice(b"1.30.164484\0");
+                    resp.push(0x80 | 0x20 | 0x01);
+                    resp.extend_from_slice(&2302u16.to_le_bytes());
+                    resp.extend_from_slice(b"battleye,external,10:00\0");
+                    resp.extend_from_slice(&221100u64.to_le_bytes());
+                    server.send_to(&resp, peer).unwrap();
+                    sent_info = true;
+                } else if pkt == b"\xff\xff\xff\xffV\x55\x66\x77\x88" {
+                    // Send a 2-part out-of-order A2S_RULES response with 1 rule (k=v).
+                    let body = b"\xff\xff\xff\xffE\x01\x00foo\0bar\0";
+                    let mid = body.len() / 2;
+                    let mut p1 = vec![0xfe, 0xff, 0xff, 0xff, 9, 0, 0, 0, 2, 1, 0, 0x04];
+                    p1.extend_from_slice(&body[mid..]);
+                    let mut p0 = vec![0xfe, 0xff, 0xff, 0xff, 9, 0, 0, 0, 2, 0, 0, 0x04];
+                    p0.extend_from_slice(&body[..mid]);
+                    server.send_to(&p1, peer).unwrap();
+                    server.send_to(&p0, peer).unwrap();
+                    sent_rules = true;
+                }
+            }
+        });
+        let (row, rules) = match query_direct(addr, Duration::from_secs(3)) {
+            Ok(v) => v,
+            Err(DirectQueryError::Fatal(e)) => panic!("unexpected fatal error: {e}"),
+            Err(DirectQueryError::UnsupportedProtocol) => panic!("unexpected unsupported"),
+        };
+        srv.join().unwrap();
+        assert_eq!(row.name.as_deref(), Some("Direct Mock"));
+        assert_eq!(row.port, 2302);
+        assert_eq!(row.players, Some(12));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "foo");
+        assert_eq!(rules[0].value, "bar");
     }
 }

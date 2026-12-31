@@ -4,11 +4,22 @@
 //!
 //! All manifest revisions are consolidated in a single CRC32-protected binary
 //! file (`verified-v2.bin`) with automatic read fallback from legacy v1 JSON.
+//! Loaded records are cached in memory across joins and flushed off the launch
+//! critical path so `DayZ_BE.exe` spawns immediately.
 use super::Mapping;
 use crate::bincache;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::{fs::File, os::windows::io::AsRawHandle, path::PathBuf};
+use std::{
+    fs::{self, File},
+    os::windows::io::AsRawHandle,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::SystemTime,
+};
 use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
@@ -23,6 +34,32 @@ use windows::Win32::{
 
 const USN_MAGIC: &[u8; 8] = b"DZUSN002";
 const USN_VERSION: u32 = 2;
+
+type FileStamp = (SystemTime, u64);
+
+struct CachedDb {
+    path: PathBuf,
+    disk_stamp: Option<FileStamp>,
+    manifests: FxHashMap<u64, Arc<Records>>,
+}
+
+static DB_CACHE: OnceLock<Mutex<Option<CachedDb>>> = OnceLock::new();
+static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static PENDING_SAVES: AtomicUsize = AtomicUsize::new(0);
+
+fn cache() -> &'static Mutex<Option<CachedDb>> {
+    DB_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn save_lock() -> &'static Mutex<()> {
+    SAVE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(super) struct Revision {
@@ -129,7 +166,7 @@ pub(super) type Records = FxHashMap<String, Revision>;
 #[derive(Default)]
 pub(super) struct VerifiedDb {
     path: Option<PathBuf>,
-    manifests: FxHashMap<u64, Records>,
+    manifests: FxHashMap<u64, Arc<Records>>,
     dirty: bool,
 }
 
@@ -143,11 +180,45 @@ impl VerifiedDb {
                 dirty: false,
             };
         }
-        let manifests = path
-            .as_ref()
-            .and_then(|p| bincache::load(p, USN_MAGIC, USN_VERSION, 64 << 20))
+        let Some(ref p) = path else {
+            return Self::default();
+        };
+        let cur_stamp = file_stamp(p);
+        {
+            let guard = cache().lock().unwrap();
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == *p
+                    && (PENDING_SAVES.load(Ordering::Acquire) > 0 || cached.disk_stamp == cur_stamp)
+                {
+                    return Self {
+                        path,
+                        manifests: cached.manifests.clone(),
+                        dirty: false,
+                    };
+                }
+            }
+        }
+        let manifests = bincache::load(p, USN_MAGIC, USN_VERSION, 64 << 20)
             .and_then(|b| decode_db(&b))
             .unwrap_or_default();
+        {
+            let mut guard = cache().lock().unwrap();
+            // Re-check in case a background save merged newer records while reading disk.
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == *p && PENDING_SAVES.load(Ordering::Acquire) > 0 {
+                    return Self {
+                        path,
+                        manifests: cached.manifests.clone(),
+                        dirty: false,
+                    };
+                }
+            }
+            *guard = Some(CachedDb {
+                path: p.clone(),
+                disk_stamp: cur_stamp,
+                manifests: manifests.clone(),
+            });
+        }
         Self {
             path,
             manifests,
@@ -155,7 +226,7 @@ impl VerifiedDb {
         }
     }
 
-    pub fn records_for(&mut self, manifest: u64, force: bool) -> Option<&Records> {
+    pub fn records_for(&mut self, manifest: u64, force: bool) -> Option<Arc<Records>> {
         if force {
             return None;
         }
@@ -172,21 +243,21 @@ impl VerifiedDb {
                 for (k, v) in legacy {
                     map.insert(k, v);
                 }
-                e.insert(map);
+                e.insert(Arc::new(map));
                 self.dirty = true;
             }
         }
-        self.manifests.get(&manifest)
+        self.manifests.get(&manifest).cloned()
     }
 
     pub fn update_manifest(&mut self, manifest: u64, next: Records) {
         if next.is_empty() {
             return;
         }
-        if self.manifests.get(&manifest) == Some(&next) {
+        if self.manifests.get(&manifest).map(Arc::as_ref) == Some(&next) {
             return;
         }
-        self.manifests.insert(manifest, next);
+        self.manifests.insert(manifest, Arc::new(next));
         self.dirty = true;
     }
 
@@ -197,20 +268,92 @@ impl VerifiedDb {
         let Some(ref path) = self.path else {
             return;
         };
-        let payload = encode_db(&self.manifests);
-        if let Err(e) = bincache::save(path, USN_MAGIC, USN_VERSION, &payload) {
-            tracing::warn!("Could not persist verified-v2.bin: {e}");
+        let merged = {
+            let mut guard = cache().lock().unwrap();
+            let entry = guard.get_or_insert_with(|| CachedDb {
+                path: path.clone(),
+                disk_stamp: None,
+                manifests: FxHashMap::default(),
+            });
+            if entry.path != *path {
+                entry.path = path.clone();
+                entry.disk_stamp = None;
+                entry.manifests.clear();
+            }
+            for (&mid, recs) in &self.manifests {
+                entry.manifests.insert(mid, recs.clone());
+            }
+            entry.manifests.clone()
+        };
+
+        let merged = Arc::new(merged);
+        #[cfg(test)]
+        {
+            flush_to_disk(path.clone(), &merged, None);
+        }
+        #[cfg(not(test))]
+        {
+            let gen = SAVE_GEN.fetch_add(1, Ordering::Release) + 1;
+            PENDING_SAVES.fetch_add(1, Ordering::Release);
+            let p = path.clone();
+            let bg = Arc::clone(&merged);
+            let spawned = std::thread::Builder::new()
+                .name("verified-db-save".into())
+                .spawn(move || {
+                    struct PendingGuard;
+                    impl Drop for PendingGuard {
+                        fn drop(&mut self) {
+                            PENDING_SAVES.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                    let _guard = PendingGuard;
+                    flush_to_disk(p, &bg, Some(gen));
+                });
+            if spawned.is_err() {
+                PENDING_SAVES.fetch_sub(1, Ordering::Release);
+                flush_to_disk(path.clone(), &merged, Some(gen));
+            }
         }
     }
 }
 
-fn encode_db(db: &FxHashMap<u64, Records>) -> Vec<u8> {
+fn flush_to_disk(path: PathBuf, manifests: &FxHashMap<u64, Arc<Records>>, gen: Option<u64>) {
+    let _io = save_lock().lock().unwrap();
+    if let Some(expected) = gen {
+        if SAVE_GEN.load(Ordering::Acquire) != expected {
+            return;
+        }
+    }
+    let payload = encode_db(manifests);
+    if let Err(e) = bincache::save(&path, USN_MAGIC, USN_VERSION, &payload) {
+        tracing::warn!("Could not persist verified-v2.bin: {e}");
+        return;
+    }
+    let stamp = file_stamp(&path);
+    let mut guard = cache().lock().unwrap();
+    if let Some(cached) = guard.as_mut() {
+        if cached.path == path {
+            cached.disk_stamp = stamp;
+        }
+    }
+}
+
+pub(super) fn prewarm() {
+    let _ = std::thread::Builder::new()
+        .name("verified-db-prewarm".into())
+        .spawn(|| {
+            crate::winproc::set_below_normal_priority();
+            let _ = VerifiedDb::load(false);
+        });
+}
+
+fn encode_db(db: &FxHashMap<u64, Arc<Records>>) -> Vec<u8> {
     let mut w = bincache::Writer::with_capacity(db.len() * 1024 + 16);
     w.u32(db.len() as u32);
     for (&mid, recs) in db {
         w.u64(mid);
         w.u32(recs.len() as u32);
-        for (name, r) in recs {
+        for (name, r) in recs.as_ref() {
             w.str(name);
             w.u64(r.volume);
             w.raw(&r.file);
@@ -224,7 +367,7 @@ fn encode_db(db: &FxHashMap<u64, Records>) -> Vec<u8> {
     w.into_bytes()
 }
 
-fn decode_db(bytes: &[u8]) -> Option<FxHashMap<u64, Records>> {
+fn decode_db(bytes: &[u8]) -> Option<FxHashMap<u64, Arc<Records>>> {
     let mut r = bincache::Reader::new(bytes);
     let mcount = r.u32()? as usize;
     if mcount > 100_000 {
@@ -260,7 +403,7 @@ fn decode_db(bytes: &[u8]) -> Option<FxHashMap<u64, Records>> {
                 },
             );
         }
-        db.insert(mid, recs);
+        db.insert(mid, Arc::new(recs));
     }
     Some(db)
 }

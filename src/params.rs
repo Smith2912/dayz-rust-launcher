@@ -210,6 +210,22 @@ pub fn join(args: &[String]) -> String {
 fn key(arg: &str) -> &str {
     arg.split_once('=').map_or(arg, |p| p.0)
 }
+pub fn apply_fast_join_flags(args: &mut Vec<String>, cpu_count: usize) {
+    let defaults = [
+        "-noSplash".to_owned(),
+        "-skipIntro".to_owned(),
+        "-noPause".to_owned(),
+        "-world=empty".to_owned(),
+        format!("-cpuCount={}", cpu_count.clamp(2, 16)),
+    ];
+    for flag in defaults {
+        let flag_key = key(&flag);
+        if !args.iter().any(|a| key(a).eq_ignore_ascii_case(flag_key)) {
+            args.push(flag);
+        }
+    }
+}
+
 pub fn compose(
     raw: &str,
     fields: Vec<String>,
@@ -285,5 +301,41 @@ mod launch_tests {
         assert!(!parameters_contains_server(&split(
             r#""-name=not -server""#
         )));
+    }
+
+    #[test]
+    fn fast_join_flags_append_without_duplicating_user_overrides() {
+        let mut empty = Vec::new();
+        apply_fast_join_flags(&mut empty, 12);
+        assert_eq!(
+            empty,
+            [
+                "-noSplash",
+                "-skipIntro",
+                "-noPause",
+                "-world=empty",
+                "-cpuCount=12"
+            ]
+        );
+
+        let mut custom = vec![
+            "-NOSPLASH".into(),
+            "-world=enoch".into(),
+            "-cpucount=6".into(),
+            "-noPause=1".into(),
+            "-connect=192.0.2.1:2302".into(),
+        ];
+        apply_fast_join_flags(&mut custom, 16);
+        assert_eq!(
+            custom,
+            [
+                "-NOSPLASH",
+                "-world=enoch",
+                "-cpucount=6",
+                "-noPause=1",
+                "-connect=192.0.2.1:2302",
+                "-skipIntro",
+            ]
+        );
     }
 }

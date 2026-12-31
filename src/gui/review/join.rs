@@ -135,13 +135,37 @@ pub(in crate::gui) fn resolve(
         }
     }
     let addr = endpoint(row)?;
-    let live = std::thread::scope(|scope| {
-        let rules = scope.spawn(|| query(addr));
-        refresh(row)?;
-        rules
-            .join()
-            .map_err(|_| "Server query worker stopped".to_string())
-    })?;
+    let live = match a2s_engine::query_direct(addr, Duration::from_secs(3)) {
+        Ok((parsed, rules)) => {
+            if parsed.port == 0 || parsed.port != row.port {
+                return Err(
+                    "Server could not confirm this game port. Check the server address.".into(),
+                );
+            }
+            row.query = addr.to_string();
+            row.name = parsed.name;
+            row.map = parsed.map;
+            row.version = build(&parsed.version).unwrap_or_default();
+            if !parsed.tags.is_empty() {
+                row.tags = parsed.tags;
+            }
+            row.locked = parsed.locked;
+            row.players = parsed.players;
+            row.max_players = parsed.max_players;
+            row.ping_ms = parsed.ping_ms;
+            Ok(rules)
+        }
+        Err(a2s_engine::DirectQueryError::UnsupportedProtocol) => {
+            std::thread::scope(|scope| {
+                let rules = scope.spawn(|| query(addr));
+                refresh(row)?;
+                rules
+                    .join()
+                    .map_err(|_| "Server query worker stopped".to_string())
+            })?
+        }
+        Err(a2s_engine::DirectQueryError::Fatal(msg)) => return Err(msg),
+    };
     let mut result = resolve_setup(
         row,
         || live.and_then(|rules| from_rules(row, &rules)),
@@ -288,6 +312,9 @@ mod tests {
             )
         };
         assert!(check(&req, &[42], &args));
+        let mut fast_args = args.clone();
+        crate::params::apply_fast_join_flags(&mut fast_args, 12);
+        assert!(check(&req, &[42], &fast_args));
         assert!(!check(&req, &[43], &args));
         for flag in ["-PORT=9999", "-server", "-connect=other"] {
             assert!(!check(&req, &[42], &[args[0].clone(), flag.to_string()]));

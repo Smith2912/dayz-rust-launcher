@@ -493,6 +493,7 @@ impl LauncherApp {
         if self.review.target.as_ref() == Some(&key) {
             return;
         }
+        self.warmup.cancel();
         let generation = self.review.generation.wrapping_add(1);
         self.review = Review {
             row: Some(row.clone()),
@@ -520,10 +521,27 @@ impl LauncherApp {
             .filter(|m| !m.path.starts_with("steam:"))
             .filter_map(|m| m.steam_id)
             .collect();
+        let ugc = self.steam.client.as_ref().map(|c| c.ugc());
         req.items
             .iter()
             .filter_map(|item| item.id)
-            .filter(|id| !installed.contains(id))
+            .filter(|id| {
+                if installed.contains(id) {
+                    return false;
+                }
+                if let Some(u) = &ugc {
+                    let st = u.item_state(steamworks::PublishedFileId(*id));
+                    if st.contains(steamworks::ItemState::INSTALLED)
+                        && !st.intersects(
+                            steamworks::ItemState::DOWNLOADING
+                                | steamworks::ItemState::DOWNLOAD_PENDING,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
             .collect()
     }
     pub(super) fn review_action(&mut self, row: &ServerRow, automatic: bool) {

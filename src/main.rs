@@ -25,6 +25,7 @@ mod presets;
 mod profiles;
 mod settings;
 mod updates;
+mod warmup;
 mod winproc;
 
 use std::sync::mpsc;

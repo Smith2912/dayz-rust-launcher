@@ -2580,8 +2580,8 @@ pub(super) fn installed(mods: &mut Vec<ModEntry>, id: u64, folder: String) {
     m.signatures_present = has_signatures(Path::new(&m.path));
     mods.push(m);
 }
-fn workshop_entry(id: u64, folder: String) -> ModEntry {
-    let name = std::fs::read_to_string(Path::new(&folder).join("meta.cpp"))
+fn read_meta_name(folder: &str) -> Option<String> {
+    std::fs::read_to_string(Path::new(folder).join("meta.cpp"))
         .ok()
         .and_then(|s| {
             s.lines().find_map(|line| {
@@ -2591,8 +2591,59 @@ fn workshop_entry(id: u64, folder: String) -> ModEntry {
                     .map(str::to_owned)
             })
         })
-        .unwrap_or_else(|| format!("Workshop {id}"));
+}
+fn workshop_entry(id: u64, folder: String) -> ModEntry {
+    let name = read_meta_name(&folder).unwrap_or_else(|| format!("Workshop {id}"));
     entry(folder, name, Some(id))
+}
+pub(super) fn merge_steam_workshop(app: &mut LauncherApp) {
+    let Some(client) = app.steam.client.as_ref() else {
+        return;
+    };
+    let ugc = client.ugc();
+    let subscribed = ugc.subscribed_items(false);
+    let mut by_id: std::collections::HashMap<u64, usize> = app
+        .mod_list
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| Some((m.steam_id?, i)))
+        .collect();
+    let mut changed = false;
+    for file_id in subscribed {
+        let state = ugc.item_state(file_id);
+        if !state.contains(steamworks::ItemState::INSTALLED) {
+            continue;
+        }
+        let Some(info) = ugc.item_install_info(file_id) else {
+            continue;
+        };
+        if !Path::new(&info.folder).join("addons").is_dir() {
+            continue;
+        }
+        if let Some(&idx) = by_id.get(&file_id.0) {
+            let m = &mut app.mod_list[idx];
+            if m.path.starts_with("steam:") {
+                if m.display.starts_with("Workshop ") {
+                    if let Some(name) = read_meta_name(&info.folder) {
+                        m.display = name;
+                    }
+                }
+                m.signatures_present = has_signatures(Path::new(&info.folder));
+                m.path = info.folder;
+                changed = true;
+            }
+        } else {
+            let mut m = workshop_entry(file_id.0, info.folder);
+            m.signatures_present = has_signatures(Path::new(&m.path));
+            let idx = app.mod_list.len();
+            app.mod_list.push(m);
+            by_id.insert(file_id.0, idx);
+            changed = true;
+        }
+    }
+    if changed {
+        app.recompute_mod_graph();
+    }
 }
 pub(super) fn add_local_paths(mods: &mut Vec<ModEntry>, paths: &[String]) {
     for path in paths {
@@ -2668,20 +2719,31 @@ pub(super) fn select_ids(mods: &mut Vec<ModEntry>, ids: &[String]) -> Vec<String
     missing
 }
 pub(super) fn apply_downloads(
-    mods: &mut [ModEntry],
+    mods: &mut Vec<ModEntry>,
     folders: &std::collections::HashMap<u64, String>,
 ) {
-    for m in mods {
-        if let Some(id) = m.steam_id {
-            if let Some(folder) = folders.get(&id) {
-                if m.path.starts_with("steam:") {
-                    m.display = format!("Workshop {id}");
-                }
-                if m.path != *folder {
-                    m.aliases
-                        .push(std::mem::replace(&mut m.path, folder.clone()));
-                }
+    let mut by_id: std::collections::HashMap<u64, usize> = mods
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| Some((m.steam_id?, i)))
+        .collect();
+    for (&id, folder) in folders {
+        if let Some(&idx) = by_id.get(&id) {
+            let m = &mut mods[idx];
+            if m.path.starts_with("steam:") || m.display == format!("Workshop {id}") {
+                m.display = read_meta_name(folder).unwrap_or_else(|| format!("Workshop {id}"));
             }
+            if m.path != *folder {
+                m.signatures_present = has_signatures(Path::new(folder));
+                m.aliases
+                    .push(std::mem::replace(&mut m.path, folder.clone()));
+            }
+        } else {
+            let mut m = workshop_entry(id, folder.clone());
+            m.signatures_present = has_signatures(Path::new(folder));
+            let idx = mods.len();
+            mods.push(m);
+            by_id.insert(id, idx);
         }
     }
 }
@@ -2810,5 +2872,46 @@ mod tests {
         assert!(matches_path(&m, "!workshop/@mod"));
         assert!(matches_path(&m, "!dzbl/@Mod_123"));
         assert!(!matches_path(&m, "!dzbl/@Other_123"));
+    }
+    #[test]
+    fn apply_downloads_inserts_new_workshop_mods_without_enabling_them() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dayz-rs-apply-dl-{}-{nanos}",
+            std::process::id()
+        ));
+        let mod_new = dir.join("3560310973");
+        std::fs::create_dir_all(mod_new.join("addons")).unwrap();
+        std::fs::write(mod_new.join("meta.cpp"), r#"name = "TraderX";"#).unwrap();
+        let mod_upd = dir.join("2441462118");
+        std::fs::create_dir_all(mod_upd.join("addons")).unwrap();
+        std::fs::write(mod_upd.join("meta.cpp"), r#"name = "Fish Knife";"#).unwrap();
+
+        let mut mods = vec![entry(
+            "steam:2441462118".into(),
+            "Workshop 2441462118 · download required".into(),
+            Some(2441462118),
+        )];
+        mods[0].enabled = true;
+        let folders = std::collections::HashMap::from([
+            (3560310973, mod_new.display().to_string()),
+            (2441462118, mod_upd.display().to_string()),
+        ]);
+        apply_downloads(&mut mods, &folders);
+
+        assert_eq!(mods.len(), 2);
+        assert_eq!(mods[0].display, "Fish Knife");
+        assert_eq!(mods[0].path, mod_upd.display().to_string());
+        assert!(mods[0].enabled);
+
+        let inserted = mods.iter().find(|m| m.steam_id == Some(3560310973)).unwrap();
+        assert_eq!(inserted.display, "TraderX");
+        assert_eq!(inserted.path, mod_new.display().to_string());
+        assert!(!inserted.enabled);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

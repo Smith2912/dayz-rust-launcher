@@ -85,10 +85,16 @@ impl AccentTheme {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct Preferences {
     #[serde(default)]
     auto_subscribe: bool,
+    #[serde(default = "default_true")]
+    fast_join: bool,
     #[serde(default)]
     perf_hud: bool,
     #[serde(default)]
@@ -122,6 +128,7 @@ fn preferences_path() -> Option<std::path::PathBuf> {
 #[derive(Default)]
 pub struct Views {
     pub auto_subscribe: bool,
+    pub fast_join: bool,
     pub perf_hud: bool,
     pub refresh_speed: NetworkSpeed,
     pub compact_servers: bool,
@@ -166,6 +173,7 @@ impl Views {
         let mut view = Self {
             default_page: 2,
             steam_links: true,
+            fast_join: true,
             ..Self::default()
         };
         view.owned = serde_json::from_value(json("Misc.json")["SubscribedAppIds"].take())
@@ -184,6 +192,7 @@ impl Views {
             view.watched = p.watched;
             view.params.favorites = p.favorites;
             view.auto_subscribe = p.auto_subscribe;
+            view.fast_join = p.fast_join;
             view.perf_hud = p.perf_hud;
             view.refresh_speed = p.refresh_speed;
             view.compact_servers = p.compact_servers;
@@ -203,6 +212,7 @@ impl Views {
             watched: self.watched.clone(),
             favorites: self.params.favorites.clone(),
             auto_subscribe: self.auto_subscribe,
+            fast_join: self.fast_join,
             perf_hud: self.perf_hud,
             refresh_speed: self.refresh_speed,
             compact_servers: self.compact_servers,
@@ -1570,7 +1580,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
         let mut open_cfg = false;
         area.show(ui, |ui| {
                 let (canvas, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1020.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1080.), Sense::hover());
                 let oy = canvas.top() - 120.;
                 text(ui, 256., 144. + oy, "Configuration", 16., accent_hover());
                 for (y, s) in [
@@ -1619,12 +1629,28 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     14.,
                     MUTED,
                 );
-                text(ui, 256., 636. + oy, "Performance & Network", 16., accent_hover());
-                text(ui, 256., 668. + oy, "Server refresh speed:", 14., WHITE);
+                check(
+                    ui,
+                    258.,
+                    632. + oy,
+                    "Fast server handshake (skip splash/intro, pre-warm mod cache, auto CPU cores)",
+                    &mut v.fast_join,
+                    "fast-join",
+                );
+                text(
+                    ui,
+                    258.,
+                    656. + oy,
+                    "Pre-warms mod configs & scripts into RAM and skips splash/menu overhead. Never modifies game files.",
+                    14.,
+                    MUTED,
+                );
+                text(ui, 256., 692. + oy, "Performance & Network", 16., accent_hover());
+                text(ui, 256., 724. + oy, "Server refresh speed:", 14., WHITE);
                 let mut speed_idx = v.refresh_speed.index();
                 combo(
                     ui,
-                    rect(413., 654. + oy, 200., 28.),
+                    rect(413., 710. + oy, 200., 28.),
                     "refresh-speed",
                     &[
                         "Safe (router-friendly)",
@@ -1637,12 +1663,12 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 check(
                     ui,
                     636.,
-                    668. + oy,
+                    724. + oy,
                     "Show performance HUD (Ctrl+Shift+P)",
                     &mut v.perf_hud,
                     "perf-hud",
                 );
-                text(ui, 256., 708. + oy, "Desktop Integration", 16., accent_hover());
+                text(ui, 256., 764. + oy, "Desktop Integration", 16., accent_hover());
                 let reg_current = matches!(
                     v.protocol_status,
                     Some(crate::protocol::RegistrationStatus::RegisteredCurrent)
@@ -1652,7 +1678,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 } else {
                     "Register dayz:// join links"
                 };
-                if button(ui, rect(258., 728. + oy, 224., 28.), btn_label, !reg_current) {
+                if button(ui, rect(258., 784. + oy, 224., 28.), btn_label, !reg_current) {
                     let res = if reg_current {
                         crate::protocol::unregister()
                     } else {
@@ -1683,22 +1709,22 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         _ => ("Not registered · opt-in only", MUTED),
                     }
                 };
-                text(ui, 496., 742. + oy, status_msg, 13.5, status_col);
+                text(ui, 496., 798. + oy, status_msg, 13.5, status_col);
                 text(
                     ui,
                     258.,
-                    770. + oy,
+                    826. + oy,
                     "Opens dayz://connect/IP:PORT links directly in the launcher's Join Review.",
                     13.5,
                     MUTED,
                 );
-                text(ui, 256., 808. + oy, "Updates & Support", 16., accent_hover());
+                text(ui, 256., 864. + oy, "Updates & Support", 16., accent_hover());
                 let check_label = if app.update_checking {
                     "Checking…"
                 } else {
                     "Check for updates"
                 };
-                if button(ui, rect(258., 828. + oy, 168., 28.), check_label, false)
+                if button(ui, rect(258., 884. + oy, 168., 28.), check_label, false)
                     && !app.update_checking
                 {
                     app.update_checking = true;
@@ -1715,13 +1741,13 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         });
                 }
                 if app.update_checking {
-                    text(ui, 440., 842. + oy, "Checking GitHub releases…", 13.5, MUTED);
+                    text(ui, 440., 898. + oy, "Checking GitHub releases…", 13.5, MUTED);
                 } else {
                     match app.update_status.clone() {
                         None => text(
                             ui,
                             440.,
-                            842. + oy,
+                            898. + oy,
                             format!("Version {} · manual check only", env!("CARGO_PKG_VERSION")),
                             13.5,
                             MUTED,
@@ -1729,7 +1755,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         Some(crate::updates::UpdateCheck::UpToDate { latest, .. }) => text(
                             ui,
                             440.,
-                            842. + oy,
+                            898. + oy,
                             format!("Up to date (v{latest})"),
                             13.5,
                             Color32::from_rgb(0x00, 0xE0, 0x90),
@@ -1738,27 +1764,27 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                             text(
                                 ui,
                                 440.,
-                                842. + oy,
+                                898. + oy,
                                 format!("Update available: v{latest}"),
                                 13.5,
                                 Color32::from_rgb(0xE0, 0xA8, 0x2E),
                             );
-                            if button(ui, rect(626., 828. + oy, 118., 28.), "Download ↗", true) {
+                            if button(ui, rect(626., 884. + oy, 118., 28.), "Download ↗", true) {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                             }
                         }
                         Some(crate::updates::UpdateCheck::Error(err)) => {
-                            text(ui, 440., 842. + oy, err, 13.5, MUTED);
+                            text(ui, 440., 898. + oy, err, 13.5, MUTED);
                         }
                     }
                 }
-                if button(ui, rect(258., 868. + oy, 168., 28.), "Open data folder", false) {
+                if button(ui, rect(258., 924. + oy, 168., 28.), "Open data folder", false) {
                     if let Some(dir) = session::path("") {
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
                     }
                 }
-                if button(ui, rect(436., 868. + oy, 168., 28.), "Copy diagnostics", false) {
+                if button(ui, rect(436., 924. + oy, 168., 28.), "Copy diagnostics", false) {
                     let backend = if cfg!(feature = "wgpu-backend") {
                         "wgpu"
                     } else {
@@ -1781,7 +1807,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     text(
                         ui,
                         618.,
-                        882. + oy,
+                        938. + oy,
                         msg,
                         13.5,
                         Color32::from_rgb(0x00, 0xE0, 0x90),
@@ -1790,17 +1816,17 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 text(
                     ui,
                     258.,
-                    908. + oy,
+                    964. + oy,
                     "Checks GitHub only when clicked. Diagnostics exclude Steam IDs and local paths.",
                     13.5,
                     MUTED,
                 );
-                text(ui, 256., 948. + oy, "Appearance & Layout", 16., accent_hover());
-                text(ui, 256., 982. + oy, "Accent theme:", 14., WHITE);
+                text(ui, 256., 1004. + oy, "Appearance & Layout", 16., accent_hover());
+                text(ui, 256., 1038. + oy, "Accent theme:", 14., WHITE);
                 let mut accent_idx = v.accent_theme.index();
                 combo(
                     ui,
-                    rect(413., 968. + oy, 220., 28.),
+                    rect(413., 1024. + oy, 220., 28.),
                     "accent-theme",
                     &[
                         "DayZ Red (Classic)",
@@ -1818,22 +1844,22 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 check(
                     ui,
                     258.,
-                    1014. + oy,
+                    1070. + oy,
                     "Compact Pro server table (30px rows, shows ~40% more servers)",
                     &mut v.compact_servers,
                     "compact-servers",
                 );
-                text(ui, 256., 1050. + oy, "DayZ Game Config", 16., accent_hover());
+                text(ui, 256., 1106. + oy, "DayZ Game Config", 16., accent_hover());
                 let open_cfg_clicked = button(
                     ui,
-                    rect(258., 1072. + oy, 250., 28.),
+                    rect(258., 1128. + oy, 250., 28.),
                     "Open DayZ Config & FPS Tweaker…",
                     false,
                 );
                 text(
                     ui,
                     522.,
-                    1086. + oy,
+                    1142. + oy,
                     "Backup keybinds/HUD & tune FPS safely",
                     13.5,
                     MUTED,
@@ -2509,5 +2535,11 @@ mod tests {
         for i in 0..4 {
             assert_eq!(AccentTheme::from_index(i).index(), i);
         }
+    }
+    #[test]
+    fn legacy_preferences_default_fast_join_enabled() {
+        let json = r#"{"default_page":2,"after_start":0,"watched":[],"favorites":[],"steam_links":true}"#;
+        let prefs: Preferences = serde_json::from_str(json).unwrap();
+        assert!(prefs.fast_join);
     }
 }

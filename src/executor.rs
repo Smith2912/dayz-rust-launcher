@@ -216,11 +216,16 @@ pub fn find_game_processes() -> Vec<u32> {
 pub fn wait_for_game_process(timeout: Duration) -> Option<u32> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        std::thread::sleep(Duration::from_millis(500));
         let pids = find_game_processes();
         if let Some(pid) = pids.first().copied() {
             return Some(pid);
         }
+        let step = if start.elapsed() < Duration::from_secs(2) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(100)
+        };
+        std::thread::sleep(step);
     }
     None
 }

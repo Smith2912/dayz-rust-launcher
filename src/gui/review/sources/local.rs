@@ -225,11 +225,12 @@ fn session_logs(dir: &Path, row: &ServerRow, r: &Requirements) -> Option<Vec<u64
         if !recent(file) {
             continue;
         }
-        let Some(log) = read_head(file, 128 * 1024) else {
+        let Some(log) = read_head(file, 32 * 1024) else {
             continue;
         };
         let Some(line) = log
             .lines()
+            .take(16)
             .find(|l| l.contains("-connect=") && l.contains("-mod="))
         else {
             continue;

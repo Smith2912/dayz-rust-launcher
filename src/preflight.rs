@@ -23,6 +23,7 @@ struct Progress {
     verified: AtomicUsize,
     cancel: AtomicBool,
     repairing: AtomicUsize,
+    retrying: AtomicUsize,
 }
 pub struct Prepared {
     pub args: Vec<String>,
@@ -34,6 +35,7 @@ pub struct Job {
     pub result: mpsc::Receiver<Result<Prepared, String>>,
     progress: Arc<Progress>,
     total: usize,
+    started: Instant,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -41,7 +43,18 @@ impl Drop for Job {
     }
 }
 impl Job {
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
     pub fn status(&self) -> String {
+        let retrying = self.progress.retrying.load(Relaxed);
+        if retrying > 0 {
+            return format!(
+                "Retrying {retrying} Workshop download(s) · {}/{} ready",
+                self.progress.ready.load(Relaxed),
+                self.total
+            );
+        }
         let repairing = self.progress.repairing.load(Relaxed);
         if repairing > 0 {
             return format!(
@@ -92,6 +105,7 @@ impl Job {
             result,
             progress,
             total,
+            started: Instant::now(),
         })
     }
 }
@@ -174,6 +188,77 @@ fn current(state: ItemState) -> bool {
         && !state.intersects(
             ItemState::DOWNLOADING | ItemState::NEEDS_UPDATE | ItemState::DOWNLOAD_PENDING,
         )
+}
+
+fn transient_retry_delay(err: &str, attempt: u8) -> Option<Duration> {
+    if attempt >= 3 {
+        return None;
+    }
+    let lower = err.to_ascii_lowercase();
+    for permanent in [
+        "accessdenied",
+        "banned",
+        "insufficientprivilege",
+        "notloggedon",
+        "diskfull",
+        "nodiskspace",
+        "invalidparam",
+        "contentversion",
+        "accountdisabled",
+    ] {
+        if lower.contains(permanent) {
+            return None;
+        }
+    }
+    let secs = match attempt {
+        0 => 3,
+        1 => 6,
+        _ => 12,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+fn is_ready_installed(
+    ugc: &steamworks::UGC,
+    id: u64,
+    live_ts: Option<u32>,
+) -> Option<(u32, u64, String)> {
+    let file = PublishedFileId(id);
+    if !current(ugc.item_state(file)) {
+        return None;
+    }
+    let info = ugc.item_install_info(file)?;
+    if info.timestamp == 0
+        || workshop_id(Path::new(&info.folder)) != Some(id)
+        || !Path::new(&info.folder).join("addons").is_dir()
+    {
+        return None;
+    }
+    if live_ts.is_some_and(|live| info.timestamp < live) {
+        return None;
+    }
+    Some((info.timestamp, info.size_on_disk, info.folder))
+}
+
+fn wait_for_install_settle(
+    ugc: &steamworks::UGC,
+    id: u64,
+    live_ts: Option<u32>,
+    cancel: &AtomicBool,
+) -> Option<(u32, u64, String)> {
+    let start = Instant::now();
+    loop {
+        if cancel.load(Relaxed) {
+            return None;
+        }
+        if let Some(ready) = is_ready_installed(ugc, id, live_ts) {
+            return Some(ready);
+        }
+        if start.elapsed() >= Duration::from_secs(20) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 // Only an approved server setup can request new subscriptions.
 fn subscribe(client: Option<&Client>, ids: &[u64], progress: &Progress) -> Result<()> {
@@ -269,10 +354,10 @@ fn live_versions(client: &Client, ids: &[u64], cancel: &AtomicBool) -> Result<Ha
     Ok(versions)
 }
 
-/// Short-lived (15s) cache of live Steam `time_updated` values from speculative
+/// Short-lived (60s) cache of live Steam `time_updated` values from speculative
 /// review pre-warms. Never bypasses live `item_state`, `item_install_info`, USN,
 /// or manifest checks on Join.
-const SPECULATIVE_TTL: Duration = Duration::from_secs(15);
+const SPECULATIVE_TTL: Duration = Duration::from_secs(60);
 
 fn speculative_cache() -> &'static std::sync::Mutex<HashMap<u64, (Instant, u32)>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (Instant, u32)>>> =
@@ -417,42 +502,68 @@ fn prepare(
                         .context("Steam is required to prepare Workshop mods")?;
                     let ugc = client.ugc();
                     let ids: Vec<_> = queue.collect();
-                    // Start local USN checks concurrently with Steam's live version query!
+                    let (mut versions, missing_versions) =
+                        if force && subscriptions.is_empty() && !joining {
+                            (HashMap::new(), Vec::new())
+                        } else if !force && repair.is_empty() {
+                            take_fresh_versions(&ids)
+                        } else {
+                            (HashMap::new(), ids.clone())
+                        };
+                    // Fire Steam's live version query FIRST so the network round trip
+                    // overlaps local item_install_info, manifest decode, and USN checks.
                     let mut pre_verified = HashMap::<u64, (u32, u64, String)>::new();
-                    if !force && repair.is_empty() {
-                        for &id in &ids {
-                            let file = PublishedFileId(id);
-                            let state = ugc.item_state(file);
-                            if current(state) && state.contains(ItemState::SUBSCRIBED) {
-                                if let Some(info) = ugc.item_install_info(file) {
-                                    if info.timestamp != 0
-                                        && workshop_id(Path::new(&info.folder)) == Some(id)
-                                        && Path::new(&info.folder).join("addons").is_dir()
-                                    {
-                                        push(Item {
-                                            folder: PathBuf::from(&info.folder),
-                                            workshop: Some(id),
-                                        })?;
-                                        pre_verified.insert(
-                                            id,
-                                            (info.timestamp, info.size_on_disk, info.folder),
-                                        );
+                    let net_res = std::thread::scope(|scope| -> Result<HashMap<u64, u32>> {
+                        let query_handle = (!missing_versions.is_empty()).then(|| {
+                            scope.spawn(|| {
+                                live_versions(client, &missing_versions, &progress.cancel)
+                            })
+                        });
+                        let local_res = (|| -> Result<()> {
+                            if !force && repair.is_empty() {
+                                for &id in &ids {
+                                    let file = PublishedFileId(id);
+                                    let state = ugc.item_state(file);
+                                    if current(state) && state.contains(ItemState::SUBSCRIBED) {
+                                        if let Some(info) = ugc.item_install_info(file) {
+                                            if info.timestamp != 0
+                                                && workshop_id(Path::new(&info.folder)) == Some(id)
+                                                && Path::new(&info.folder).join("addons").is_dir()
+                                            {
+                                                push(Item {
+                                                    folder: PathBuf::from(&info.folder),
+                                                    workshop: Some(id),
+                                                })?;
+                                                pre_verified.insert(
+                                                    id,
+                                                    (
+                                                        info.timestamp,
+                                                        info.size_on_disk,
+                                                        info.folder,
+                                                    ),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            Ok(())
+                        })();
+                        if let Err(e) = local_res {
+                            progress.cancel.store(true, Relaxed);
+                            if let Some(h) = query_handle {
+                                let _ = h.join();
+                            }
+                            return Err(e);
                         }
-                    }
-                    let versions = if force && subscriptions.is_empty() && !joining {
-                        HashMap::new()
-                    } else if !force && repair.is_empty() {
-                        let (mut known, missing) = take_fresh_versions(&ids);
-                        if !missing.is_empty() {
-                            known.extend(live_versions(client, &missing, &progress.cancel)?);
+                        match query_handle {
+                            Some(h) => h
+                                .join()
+                                .map_err(|_| anyhow::anyhow!("Steam version query failed"))?,
+                            None => Ok(HashMap::new()),
                         }
-                        known
-                    } else {
-                        live_versions(client, &ids, &progress.cancel)?
-                    };
+                    })?;
+                    versions.extend(net_res);
                     if joining || !subscriptions.is_empty() {
                         check_subscriptions(&ids, subscriptions, &versions)?;
                         if repair.is_empty() {
@@ -511,28 +622,80 @@ fn prepare(
                     downloads.len()
                 );
                     let mut queue = downloads.into_iter().peekable();
-                    let mut pending = HashSet::new();
+                    let mut pending: HashMap<u64, Instant> = HashMap::new();
+                    let mut retry_counts: HashMap<u64, u8> = HashMap::new();
+                    let mut delayed_retries: Vec<(Instant, u64)> = Vec::new();
+                    let mut queue_tail: std::collections::VecDeque<u64> =
+                        std::collections::VecDeque::new();
                     // Start the largest packages first, then reconstruct load order below.
                     ready.sort_unstable_by_key(|(_, size, _, _)| std::cmp::Reverse(*size));
                     let mut ready = ready.into_iter().peekable();
                     let mut last = Instant::now();
-                    let mut bytes = 0;
+                    let mut last_progress = (0u64, 0u64);
                     let mut check = Instant::now();
-                    while ready.peek().is_some() || queue.peek().is_some() || !pending.is_empty() {
+                    let mut kicked_idle = false;
+                    while ready.peek().is_some()
+                        || queue.peek().is_some()
+                        || !queue_tail.is_empty()
+                        || !pending.is_empty()
+                        || !delayed_retries.is_empty()
+                    {
                         ensure!(!progress.cancel.load(Relaxed), "Cancelled");
                         ensure!(
                             client.user().logged_on(),
                             "Steam went offline. Reconnect and retry."
                         );
-                        // Normal priority lets Steam schedule downloads without repeatedly
-                        // suspending the preceding item. The window bounds work, not list size.
-                        while pending.len() < 8 {
-                            let Some(id) = queue.next() else { break };
+                        let now = Instant::now();
+                        let mut i = 0;
+                        while i < delayed_retries.len() {
+                            if delayed_retries[i].0 <= now {
+                                let (_, rid) = delayed_retries.swap_remove(i);
+                                if !repair.contains(&rid) {
+                                    if let Some((ts, size, folder)) =
+                                        is_ready_installed(&ugc, rid, versions.get(&rid).copied())
+                                    {
+                                        stamps.insert(rid, (ts, size));
+                                        push(Item {
+                                            folder: PathBuf::from(&folder),
+                                            workshop: Some(rid),
+                                        })?;
+                                        folders.insert(rid, folder);
+                                        progress.ready.fetch_add(1, Relaxed);
+                                        last = Instant::now();
+                                        continue;
+                                    }
+                                }
+                                queue_tail.push_back(rid);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        progress.retrying.store(delayed_retries.len(), Relaxed);
+                        // Smaller concurrency window reduces Steam queue churn on multi-GB mods.
+                        while pending.len() < 4 {
+                            let Some(id) = queue_tail.pop_front().or_else(|| queue.next()) else {
+                                break;
+                            };
+                            if !repair.contains(&id) {
+                                if let Some((ts, size, folder)) =
+                                    is_ready_installed(&ugc, id, versions.get(&id).copied())
+                                {
+                                    stamps.insert(id, (ts, size));
+                                    push(Item {
+                                        folder: PathBuf::from(&folder),
+                                        workshop: Some(id),
+                                    })?;
+                                    folders.insert(id, folder);
+                                    progress.ready.fetch_add(1, Relaxed);
+                                    last = Instant::now();
+                                    continue;
+                                }
+                            }
                             ensure!(
                                 ugc.download_item(PublishedFileId(id), false),
                                 "Steam declined Workshop item {id}. Check the item and retry."
                             );
-                            pending.insert(id);
+                            pending.insert(id, Instant::now());
                         }
                         if let Some((id, size, time, folder)) = ready.next() {
                             stamps.insert(id, (time, size));
@@ -546,38 +709,64 @@ fn prepare(
                             continue;
                         }
                         match events.recv_timeout(Duration::from_millis(100)) {
-                            Ok((id, result)) if pending.remove(&id) => {
-                                result.map_err(|e| {
-                                    anyhow::anyhow!("Steam failed to download {id} ({e})")
-                                })?;
-                                let file = PublishedFileId(id);
-                                ensure!(
-                                current(ugc.item_state(file)),
-                                "Workshop item {id} is still updating. Retry when Steam is ready."
-                            );
-                                let info = ugc
-                                    .item_install_info(file)
-                                    .with_context(|| format!("Steam did not install {id}"))?;
-                                ensure!(
-                                    workshop_id(Path::new(&info.folder)) == Some(id),
-                                    "Unexpected Steam install location for {id}"
+                            Ok((id, result)) if pending.remove(&id).is_some() => {
+                                if let Err(e) = result {
+                                    let attempt = retry_counts.get(&id).copied().unwrap_or(0);
+                                    if let Some(delay) = transient_retry_delay(&e, attempt) {
+                                        retry_counts.insert(id, attempt + 1);
+                                        tracing::warn!(
+                                            "Transient Steam download error for {id} ({e}); retrying in {delay:?} (attempt {}/3)",
+                                            attempt + 1
+                                        );
+                                        delayed_retries.push((Instant::now() + delay, id));
+                                        progress.retrying.store(delayed_retries.len(), Relaxed);
+                                        last = Instant::now();
+                                        kicked_idle = false;
+                                        continue;
+                                    }
+                                    bail!("Steam failed to download {id} ({e})");
+                                }
+                                let settled = wait_for_install_settle(
+                                    &ugc,
+                                    id,
+                                    versions.get(&id).copied(),
+                                    &progress.cancel,
                                 );
-                                ensure!(
-                                versions.get(&id).is_none_or(|live| info.timestamp >= *live),
-                                "Steam still has an older version of Workshop item {id}. Wait for the update and retry."
-                            );
-                                stamps.insert(id, (info.timestamp, info.size_on_disk));
+                                let Some((ts, size, folder)) = settled else {
+                                    let attempt = retry_counts.get(&id).copied().unwrap_or(0);
+                                    if attempt < 3 {
+                                        retry_counts.insert(id, attempt + 1);
+                                        let delay = Duration::from_secs(match attempt {
+                                            0 => 3,
+                                            1 => 6,
+                                            _ => 12,
+                                        });
+                                        tracing::warn!(
+                                            "Workshop item {id} reported done before Steam finished committing; retrying in {delay:?} (attempt {}/3)",
+                                            attempt + 1
+                                        );
+                                        delayed_retries.push((Instant::now() + delay, id));
+                                        progress.retrying.store(delayed_retries.len(), Relaxed);
+                                        last = Instant::now();
+                                        continue;
+                                    }
+                                    bail!(
+                                        "Steam still has not finished committing Workshop item {id}. Wait for Steam to finish and retry."
+                                    );
+                                };
+                                stamps.insert(id, (ts, size));
                                 if stale_pre.contains(&id) {
-                                    deferred_verify.push((id, info.folder.clone()));
+                                    deferred_verify.push((id, folder.clone()));
                                 } else {
                                     push(Item {
-                                        folder: PathBuf::from(&info.folder),
+                                        folder: PathBuf::from(&folder),
                                         workshop: Some(id),
                                     })?;
                                 }
-                                folders.insert(id, info.folder);
+                                folders.insert(id, folder);
                                 progress.ready.fetch_add(1, Relaxed);
                                 last = Instant::now();
+                                kicked_idle = false;
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
                                 bail!("Steam callback channel closed")
@@ -586,21 +775,78 @@ fn prepare(
                         }
                         if check.elapsed() > Duration::from_secs(2) {
                             check = Instant::now();
-                            let n = pending
+                            // Recover missed/early callbacks if Steam already finished committing.
+                            let completed_ids: Vec<(u64, u32, u64, String)> = pending
                                 .iter()
-                                .filter_map(|id| ugc.item_download_info(PublishedFileId(*id)))
-                                .map(|x| x.0)
-                                .sum::<u64>();
-                            if n != bytes {
-                                bytes = n;
-                                last = check
+                                .filter(|(id, queued_at)| {
+                                    !repair.contains(*id)
+                                        && queued_at.elapsed() >= Duration::from_secs(3)
+                                })
+                                .filter_map(|(&id, _)| {
+                                    is_ready_installed(&ugc, id, versions.get(&id).copied())
+                                        .map(|(ts, size, folder)| (id, ts, size, folder))
+                                })
+                                .collect();
+                            for (id, ts, size, folder) in completed_ids {
+                                pending.remove(&id);
+                                stamps.insert(id, (ts, size));
+                                if stale_pre.contains(&id) {
+                                    deferred_verify.push((id, folder.clone()));
+                                } else {
+                                    push(Item {
+                                        folder: PathBuf::from(&folder),
+                                        workshop: Some(id),
+                                    })?;
+                                }
+                                folders.insert(id, folder);
+                                progress.ready.fetch_add(1, Relaxed);
+                                last = check;
+                                kicked_idle = false;
                             }
+                            let mut sum_dl = 0u64;
+                            let mut sum_tot = 0u64;
+                            let mut any_active = false;
+                            for &id in pending.keys() {
+                                let file = PublishedFileId(id);
+                                if ugc
+                                    .item_state(file)
+                                    .intersects(ItemState::DOWNLOADING | ItemState::DOWNLOAD_PENDING)
+                                {
+                                    any_active = true;
+                                }
+                                if let Some((d, t)) = ugc.item_download_info(file) {
+                                    sum_dl = sum_dl.saturating_add(d);
+                                    sum_tot = sum_tot.saturating_add(t);
+                                }
+                            }
+                            if (sum_dl, sum_tot) != last_progress {
+                                last_progress = (sum_dl, sum_tot);
+                                last = check;
+                                kicked_idle = false;
+                            }
+                            if !any_active
+                                && delayed_retries.is_empty()
+                                && !pending.is_empty()
+                                && !kicked_idle
+                                && last.elapsed() >= Duration::from_secs(60)
+                            {
+                                kicked_idle = true;
+                                for &id in pending.keys() {
+                                    let _ = ugc.download_item(PublishedFileId(id), false);
+                                }
+                            }
+                            let stall_limit = if any_active {
+                                Duration::from_secs(900)
+                            } else {
+                                Duration::from_secs(300)
+                            };
                             ensure!(
-                            last.elapsed() < Duration::from_secs(600),
-                            "Workshop downloads stalled. Check the Steam download queue and retry."
-                        );
+                                last.elapsed() < stall_limit,
+                                "Workshop downloads stalled. Check the Steam download queue and retry."
+                            );
                         }
                     }
+                    progress.retrying.store(0, Relaxed);
                 }
                 Ok(())
             },
@@ -676,6 +922,10 @@ fn prepare(
         let ugc = client.ugc();
         for (id, stamp) in stamps {
             let file = PublishedFileId(id);
+            let wait_start = Instant::now();
+            while !current(ugc.item_state(file)) && wait_start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             ensure!(
                 current(ugc.item_state(file))
                     && ugc.item_install_info(file).is_some_and(
@@ -793,6 +1043,26 @@ mod tests {
         assert!(check_subscriptions(&[1], &[2], &versions).is_err());
     }
 
+    #[test]
+    fn transient_download_errors_retry_with_backoff_and_permanent_fail_immediately() {
+        assert_eq!(transient_retry_delay("Failure", 0), Some(Duration::from_secs(3)));
+        assert_eq!(transient_retry_delay("Busy", 1), Some(Duration::from_secs(6)));
+        assert_eq!(transient_retry_delay("Timeout", 2), Some(Duration::from_secs(12)));
+        assert_eq!(transient_retry_delay("Failure", 3), None);
+        for perm in [
+            "AccessDenied",
+            "Banned",
+            "InsufficientPrivilege",
+            "NotLoggedOn",
+            "DiskFull",
+            "NoDiskSpace",
+            "InvalidParam",
+            "ContentVersion",
+            "AccountDisabled",
+        ] {
+            assert_eq!(transient_retry_delay(perm, 0), None, "expected no retry for {perm}");
+        }
+    }
     #[test]
     fn only_live_installed_subscriptions_can_skip_download() {
         let good = ItemState::INSTALLED | ItemState::SUBSCRIBED;
