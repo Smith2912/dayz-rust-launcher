@@ -2,6 +2,11 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
+## v1.0.3 — Accurate Mod Dependency Graph & 1-Click Load-Order Fix
+- **Fixed false-positive "Missing dependency" errors in Mod Graph (`src/mod_graph.rs`):** Scans `config.bin`/`config.cpp` at any subfolder depth inside PBOs (preferring compiled `config.bin` over sibling `config.cpp`), decompresses DayZ/Arma `Cprs` (LZSS) config entries with checksum verification, strips `//` & `/* ... */` comments outside strings, and ignores optional `#ifdef`/`#if` integration blocks while preserving `#ifndef` guards. Eliminates false missing-dependency warnings for built-in stubs (e.g., `MMG Base Storage` → `codelock`), optional integrations (e.g., `LBmaster_Garage`), and commented examples (e.g., `gebsfish`).
+- **Grouped PBO prefix & CfgPatches conflicts (`src/mod_graph.rs`, `src/gui/mods_page.rs`):** Collapses multi-mod and multi-PBO overlaps into one row per conflicting mod set with hover tooltips showing all mods and shared prefixes/classes instead of repeating duplicate pairwise rows.
+- **One-click full-graph load-order fix (`src/mod_graph.rs`):** Upgraded **Fix All Order Issues** to stable Kahn topological sorting over all enabled mod dependencies (with source-SCC cycle handling), resolving multi-hop dependency chains in a single click without breaking already-valid load order.
+
 ## v1.0.2 — Dummy-Proof Windows Installer
 - **Dummy-proof Windows installer (`installer/DayZLauncher.iss`, `build.rs`, `package.ps1`, `.github/workflows/ci.yml`):** Added a single-file, zero-UAC Inno Setup 6 installer (`DayZLauncher-Rust-Setup.exe`) installing per-user to `%LOCALAPPDATA%\Programs\DayZ Rust Launcher` with 2-click express defaults (`DisableDirPage`, `DisableProgramGroupPage`, `DisableReadyPage`), Steam/DayZ auto-detection welcome screen, automatic safe in-place upgrade (auto-closing any open or tray-minimized launcher), Desktop & Start Menu shortcuts, optional `dayz://` HKCU link checkbox, clean Apps & Features uninstaller (preserving user settings unless confirmed), branded wizard BMPs generated in `build.rs`, and CI packaging enforcement via `package.ps1 -RequireInstaller`.
 

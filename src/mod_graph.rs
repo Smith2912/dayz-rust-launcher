@@ -8,10 +8,15 @@ use std::{
     time::SystemTime,
 };
 
-const MAX_HEADER_BYTES: usize = 1024 * 1024;
-const MAX_CONFIG_BYTES: usize = 512 * 1024;
+const INITIAL_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HEADER_ENTRIES: usize = 65_536;
+const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREFIX_BYTES: usize = 512;
+const MAX_CONFIGS_PER_DIR: usize = 4;
 const PBO_EXT_METHOD: u32 = 0x5665_7273; // "sreV" LE
+const PBO_CPRS_METHOD: u32 = 0x4370_7273; // "Cprs" LE
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PboMeta {
@@ -56,14 +61,12 @@ pub enum ModIssue {
         dep_name: String,
     },
     PrefixCollision {
-        prefix: String,
-        mod_a: (usize, String),
-        mod_b: (usize, String),
+        prefixes: Vec<String>,
+        mods: Vec<(usize, String)>,
     },
     PatchCollision {
-        patch: String,
-        mod_a: (usize, String),
-        mod_b: (usize, String),
+        patches: Vec<String>,
+        mods: Vec<(usize, String)>,
     },
 }
 
@@ -71,6 +74,8 @@ pub enum ModIssue {
 pub struct ModGraphReport {
     pub issues: Vec<ModIssue>,
     pub mod_warnings: FxHashMap<usize, Vec<String>>,
+    /// All enabled `(dependency_idx, dependent_idx)` edges, including already-satisfied ones.
+    pub dep_edges: Vec<(usize, usize)>,
     pub scanned_mods: usize,
     pub scanned_pbos: usize,
 }
@@ -354,85 +359,259 @@ fn parse_rap_cfg_patches(data: &[u8]) -> (Vec<String>, Vec<String>) {
     (patches, required)
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Strips `//` and `/* ... */` comments outside quoted strings while preserving newlines.
+fn strip_cpp_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_str = false;
+    while let Some(ch) = chars.next() {
+        if in_str {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        out.push(chars.next().unwrap());
+                    }
+                }
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                out.push(ch);
+            }
+            '/' => match chars.peek() {
+                Some('/') => {
+                    chars.next();
+                    while let Some(&next) = chars.peek() {
+                        if next == '\n' {
+                            break;
+                        }
+                        chars.next();
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    out.push(' ');
+                    while let Some(c) = chars.next() {
+                        if c == '\n' {
+                            out.push('\n');
+                        } else if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => out.push(ch),
+            },
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Drops optional `#ifdef` / `#if` blocks and preprocessor directives while keeping `#ifndef` guards active.
+fn strip_cpp_optional_ifdefs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cond_stack: Vec<bool> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            let dir_start = after_hash.trim_start_matches([' ', '\t']);
+            let dir_len = dir_start
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(dir_start.len());
+            let dir = dir_start[..dir_len].to_ascii_lowercase();
+            match dir.as_str() {
+                "ifdef" | "if" => cond_stack.push(false),
+                "ifndef" => cond_stack.push(true),
+                "elif" => {
+                    if let Some(top) = cond_stack.last_mut() {
+                        *top = false;
+                    }
+                }
+                "else" => {
+                    if let Some(top) = cond_stack.last_mut() {
+                        *top = !*top;
+                    }
+                }
+                "endif" => {
+                    cond_stack.pop();
+                }
+                _ => {}
+            }
+            out.push('\n');
+            continue;
+        }
+        if cond_stack.iter().all(|&active| active) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 fn parse_cpp_cfg_patches(text: &str) -> (Vec<String>, Vec<String>) {
     let mut patches = Vec::new();
     let mut required = Vec::new();
-    let lower = text.to_ascii_lowercase();
-    let Some(idx) = lower.find("class cfgpatches") else {
+    let cleaned = strip_cpp_optional_ifdefs(&strip_cpp_comments(text));
+    let lower = cleaned.to_ascii_lowercase();
+    let bytes = cleaned.as_bytes();
+    let mut search_from = 0usize;
+    let mut open_rel = None;
+    while let Some(rel) = lower[search_from..].find("class") {
+        let pos = search_from + rel;
+        search_from = pos + 5;
+        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+            continue;
+        }
+        let after_class = &lower[pos + 5..];
+        let trimmed = after_class.trim_start_matches([' ', '\t', '\r', '\n']);
+        if trimmed.len() == after_class.len() {
+            continue;
+        }
+        if let Some(after_name) = trimmed.strip_prefix("cfgpatches") {
+            let next_ok = after_name
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| !is_ident_byte(b));
+            if next_ok {
+                let ws_trimmed = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
+                if ws_trimmed.starts_with('{') {
+                    let body_start = cleaned.len() - ws_trimmed.len() + 1;
+                    open_rel = Some(body_start);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(body_start) = open_rel else {
         return (patches, required);
     };
-    let rest = &text[idx..];
-    let Some(open_rel) = rest.find('{') else {
-        return (patches, required);
-    };
-    let body = &rest[open_rel + 1..];
+    let body = &cleaned[body_start..];
+    let body_bytes = body.as_bytes();
     let mut depth = 1i32;
-    let mut end_idx = body.len();
-    for (i, ch) in body.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
+    let mut end_idx = body_bytes.len();
+    let mut bi = 0usize;
+    let mut in_str = false;
+    while bi < body_bytes.len() {
+        let b = body_bytes[bi];
+        if in_str {
+            if b == b'\\' && bi + 1 < body_bytes.len() && (body_bytes[bi + 1] == b'"' || body_bytes[bi + 1] == b'\\') {
+                bi += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            bi += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    end_idx = i;
+                    end_idx = bi;
                     break;
                 }
             }
             _ => {}
         }
+        bi += 1;
     }
+
     let section = &body[..end_idx];
     let sec_bytes = section.as_bytes();
     let sec_lower = section.to_ascii_lowercase();
     let mut i = 0usize;
     let mut cur_depth = 0i32;
     while i < sec_bytes.len() {
-        if sec_bytes[i] == b'{' {
-            cur_depth += 1;
-            i += 1;
-            continue;
-        }
-        if sec_bytes[i] == b'}' {
-            cur_depth -= 1;
-            i += 1;
-            continue;
-        }
-        if cur_depth == 0 && sec_lower[i..].starts_with("class ") {
-            let after = &section[i + 6..];
-            let trimmed = after.trim_start();
-            let name_len = trimmed
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(trimmed.len());
-            let name = &trimmed[..name_len];
-            if !name.is_empty() {
-                patches.push(name.to_owned());
-            }
-            i += 6 + (after.len() - trimmed.len()) + name_len;
-            continue;
-        }
-        if cur_depth >= 1 && sec_lower[i..].starts_with("requiredaddons") {
-            let after = &section[i..];
-            if let (Some(lb), Some(rb)) = (after.find('{'), after.find('}')) {
-                if rb > lb {
-                    let list = &after[lb + 1..rb];
-                    let mut in_q = false;
-                    let mut cur = String::new();
-                    for ch in list.chars() {
-                        if ch == '"' {
-                            if in_q {
-                                if !cur.is_empty() {
-                                    required.push(std::mem::take(&mut cur));
-                                }
-                                in_q = false;
-                            } else {
-                                in_q = true;
-                            }
-                        } else if in_q {
-                            cur.push(ch);
-                        }
+        match sec_bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < sec_bytes.len() {
+                    if sec_bytes[i] == b'\\' && i + 1 < sec_bytes.len() && (sec_bytes[i + 1] == b'"' || sec_bytes[i + 1] == b'\\') {
+                        i += 2;
+                        continue;
                     }
-                    i += rb + 1;
-                    continue;
+                    if sec_bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'{' => {
+                cur_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                cur_depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let at_word_start = i == 0 || !is_ident_byte(sec_bytes[i - 1]);
+        if at_word_start && cur_depth == 0 && sec_lower[i..].starts_with("class") {
+            let after = &section[i + 5..];
+            let trimmed = after.trim_start_matches([' ', '\t', '\r', '\n']);
+            if trimmed.len() < after.len() {
+                let name_len = trimmed
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(trimmed.len());
+                let name = &trimmed[..name_len];
+                if !name.is_empty() {
+                    patches.push(name.to_owned());
+                }
+                i += 5 + (after.len() - trimmed.len()) + name_len;
+                continue;
+            }
+        }
+        if at_word_start && cur_depth >= 1 && sec_lower[i..].starts_with("requiredaddons") {
+            let after = &section[i + 14..];
+            if let Some(lb) = after.find('{') {
+                let between = &after[..lb];
+                let valid_between = between
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'[' | b']' | b'+' | b'='));
+                if valid_between {
+                    if let Some(rb_rel) = after[lb + 1..].find('}') {
+                        let list = &after[lb + 1..lb + 1 + rb_rel];
+                        // Decode quoted strings cleanly preserving UTF-8 chars.
+                        let mut lchars = list.chars().peekable();
+                        while let Some(c) = lchars.next() {
+                            if c == '"' {
+                                let mut cur = String::new();
+                                while let Some(sc) = lchars.next() {
+                                    if sc == '"' {
+                                        if lchars.peek() == Some(&'"') {
+                                            lchars.next();
+                                            cur.push('"');
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    cur.push(sc);
+                                }
+                                if !cur.is_empty() {
+                                    required.push(cur);
+                                }
+                            }
+                        }
+                        i += 14 + lb + 1 + rb_rel + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -441,91 +620,266 @@ fn parse_cpp_cfg_patches(text: &str) -> (Vec<String>, Vec<String>) {
     (patches, required)
 }
 
-pub fn inspect_pbo(path: &Path) -> Option<PboMeta> {
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    let header_read = file_len.min(MAX_HEADER_BYTES as u64) as usize;
-    let mut buf = vec![0u8; header_read];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
-    if buf.len() < 21 {
+/// Decompresses an Arma/DayZ PBO LZSS (`Cprs`) entry and verifies its trailing 32-bit byte sum.
+fn decompress_pbo_lzss(src: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+    if expected_size == 0 || expected_size > MAX_CONFIG_BYTES || src.len() < 5 {
         return None;
     }
+    let limit = src.len() - 4;
+    let stored_chk = u32::from_le_bytes(src[limit..].try_into().ok()?);
+    let mut out = Vec::with_capacity(expected_size);
+    let mut pos = 0usize;
+    let mut flags = 0u32;
+    while out.len() < expected_size && pos < limit {
+        flags >>= 1;
+        if (flags & 0x100) == 0 {
+            flags = (src[pos] as u32) | 0xFF00;
+            pos += 1;
+            if pos >= limit {
+                break;
+            }
+        }
+        if flags & 1 != 0 {
+            out.push(src[pos]);
+            pos += 1;
+        } else {
+            if pos + 2 > limit {
+                break;
+            }
+            let b1 = src[pos] as usize;
+            let b2 = src[pos + 1] as usize;
+            pos += 2;
+            let rpos = b1 | ((b2 & 0xF0) << 4);
+            let rlen = (b2 & 0x0F) + 3;
+            if rpos == 0 {
+                return None;
+            }
+            let start = out.len() as isize - rpos as isize;
+            for k in 0..rlen {
+                if out.len() >= expected_size {
+                    break;
+                }
+                let idx = start + k as isize;
+                out.push(if idx < 0 { 0x20 } else { out[idx as usize] });
+            }
+        }
+    }
+    if out.len() != expected_size {
+        return None;
+    }
+    let mut sum_u = 0u32;
+    let mut sum_s = 0u32;
+    for &b in &out {
+        sum_u = sum_u.wrapping_add(b as u32);
+        sum_s = sum_s.wrapping_add((b as i8) as i32 as u32);
+    }
+    (sum_u == stored_chk || sum_s == stored_chk).then_some(out)
+}
 
+fn classify_config_entry(name: &str) -> Option<(String, bool)> {
+    let norm = name.replace('/', "\\");
+    let trimmed = norm.trim_start_matches('\\').to_ascii_lowercase();
+    let (dir, file_name) = trimmed.rsplit_once('\\').unwrap_or(("", trimmed.as_str()));
+    match file_name {
+        "config.bin" => Some((dir.to_owned(), true)),
+        "config.cpp" => Some((dir.to_owned(), false)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConfigEntryLoc {
+    rel: u64,
+    disk_size: usize,
+    orig_size: usize,
+    compressed: bool,
+}
+
+struct ParsedPboHeader {
+    prefix: Option<String>,
+    prefix_file: Option<(u64, usize)>,
+    data_base: u64,
+    configs_by_dir: FxHashMap<String, (Vec<ConfigEntryLoc>, Vec<ConfigEntryLoc>)>,
+}
+
+enum HeaderParseResult {
+    Complete(ParsedPboHeader),
+    NeedMore,
+    Invalid,
+}
+
+fn record_pbo_entry(
+    name: &str,
+    method: u32,
+    orig: u32,
+    size: u32,
+    rel: u64,
+    prefix_file: &mut Option<(u64, usize)>,
+    configs_by_dir: &mut FxHashMap<String, (Vec<ConfigEntryLoc>, Vec<ConfigEntryLoc>)>,
+) {
+    let trimmed_norm = name.trim_start_matches(['\\', '/']).to_ascii_lowercase();
+    if method == 0
+        && (trimmed_norm == "$pboprefix$" || trimmed_norm == "$prefix$")
+        && (size as usize) <= MAX_PREFIX_BYTES
+    {
+        *prefix_file = Some((rel, size as usize));
+        return;
+    }
+    let Some((dir, is_bin)) = classify_config_entry(name) else {
+        return;
+    };
+    let loc = if method == 0 && size > 0 && (size as usize) <= MAX_CONFIG_BYTES {
+        ConfigEntryLoc {
+            rel,
+            disk_size: size as usize,
+            orig_size: size as usize,
+            compressed: false,
+        }
+    } else if method == PBO_CPRS_METHOD
+        && size > 4
+        && (size as usize) <= MAX_CONFIG_BYTES
+        && orig > 0
+        && (orig as usize) <= MAX_CONFIG_BYTES
+    {
+        ConfigEntryLoc {
+            rel,
+            disk_size: size as usize,
+            orig_size: orig as usize,
+            compressed: true,
+        }
+    } else {
+        return;
+    };
+    let pair = configs_by_dir.entry(dir).or_default();
+    let list = if is_bin { &mut pair.0 } else { &mut pair.1 };
+    if list.len() < MAX_CONFIGS_PER_DIR {
+        list.push(loc);
+    }
+}
+
+fn parse_pbo_header(buf: &[u8]) -> HeaderParseResult {
+    if buf.len() < 21 {
+        return HeaderParseResult::Invalid;
+    }
     let mut pos = 0usize;
     let mut prefix = None;
     let mut data_cursor = 0u64;
-    let mut config_bin = None;
-    let mut config_cpp = None;
     let mut prefix_file = None;
+    let mut configs_by_dir: FxHashMap<String, (Vec<ConfigEntryLoc>, Vec<ConfigEntryLoc>)> =
+        FxHashMap::default();
 
-    let first_name = read_cstr_from(&buf, &mut pos)?;
-    let first_method = read_u32_le(&buf, &mut pos)?;
-    let _orig = read_u32_le(&buf, &mut pos)?;
-    let _res = read_u32_le(&buf, &mut pos)?;
-    let _ts = read_u32_le(&buf, &mut pos)?;
-    let first_size = read_u32_le(&buf, &mut pos)?;
+    let (Some(first_name), Some(first_method), Some(first_orig), Some(_), Some(_), Some(first_size)) = (
+        read_cstr_from(buf, &mut pos),
+        read_u32_le(buf, &mut pos),
+        read_u32_le(buf, &mut pos),
+        read_u32_le(buf, &mut pos),
+        read_u32_le(buf, &mut pos),
+        read_u32_le(buf, &mut pos),
+    ) else {
+        return HeaderParseResult::NeedMore;
+    };
 
     if first_name.is_empty() && first_method == PBO_EXT_METHOD {
         loop {
-            let key = read_cstr_from(&buf, &mut pos)?;
+            let Some(key) = read_cstr_from(buf, &mut pos) else {
+                return HeaderParseResult::NeedMore;
+            };
             if key.is_empty() {
                 break;
             }
-            let val = read_cstr_from(&buf, &mut pos)?;
+            let Some(val) = read_cstr_from(buf, &mut pos) else {
+                return HeaderParseResult::NeedMore;
+            };
             if key.eq_ignore_ascii_case("prefix") {
                 prefix = normalize_prefix(&val);
             }
         }
     } else if first_name.is_empty() {
-        return None;
+        return HeaderParseResult::Invalid;
     } else {
-        if first_method == 0 && (first_size as usize) <= MAX_CONFIG_BYTES {
-            let lower = first_name.to_ascii_lowercase();
-            if lower == "config.bin" {
-                config_bin = Some((0u64, first_size as usize));
-            } else if lower == "config.cpp" {
-                config_cpp = Some((0u64, first_size as usize));
-            } else if (lower == "$pboprefix$" || lower == "$prefix$")
-                && (first_size as usize) <= MAX_PREFIX_BYTES
-            {
-                prefix_file = Some((0u64, first_size as usize));
-            }
-        }
+        record_pbo_entry(
+            &first_name,
+            first_method,
+            first_orig,
+            first_size,
+            0,
+            &mut prefix_file,
+            &mut configs_by_dir,
+        );
         data_cursor += first_size as u64;
     }
 
     let mut count = 0usize;
     loop {
-        if count > 20_000 {
-            return None;
+        if count > MAX_HEADER_ENTRIES {
+            return HeaderParseResult::Invalid;
         }
         count += 1;
-        let name = read_cstr_from(&buf, &mut pos)?;
-        let method = read_u32_le(&buf, &mut pos)?;
-        let _orig = read_u32_le(&buf, &mut pos)?;
-        let _res = read_u32_le(&buf, &mut pos)?;
-        let _ts = read_u32_le(&buf, &mut pos)?;
-        let size = read_u32_le(&buf, &mut pos)?;
+        let (Some(name), Some(method), Some(orig), Some(_), Some(_), Some(size)) = (
+            read_cstr_from(buf, &mut pos),
+            read_u32_le(buf, &mut pos),
+            read_u32_le(buf, &mut pos),
+            read_u32_le(buf, &mut pos),
+            read_u32_le(buf, &mut pos),
+            read_u32_le(buf, &mut pos),
+        ) else {
+            return HeaderParseResult::NeedMore;
+        };
         if name.is_empty() {
             break;
         }
-        if method == 0 {
-            let lower = name.to_ascii_lowercase();
-            if lower == "config.bin" && (size as usize) <= MAX_CONFIG_BYTES {
-                config_bin = Some((data_cursor, size as usize));
-            } else if lower == "config.cpp" && (size as usize) <= MAX_CONFIG_BYTES {
-                config_cpp = Some((data_cursor, size as usize));
-            } else if (lower == "$pboprefix$" || lower == "$prefix$")
-                && (size as usize) <= MAX_PREFIX_BYTES
-            {
-                prefix_file = Some((data_cursor, size as usize));
-            }
-        }
+        record_pbo_entry(
+            &name,
+            method,
+            orig,
+            size,
+            data_cursor,
+            &mut prefix_file,
+            &mut configs_by_dir,
+        );
         data_cursor = data_cursor.saturating_add(size as u64);
     }
 
-    let data_base = pos as u64;
+    HeaderParseResult::Complete(ParsedPboHeader {
+        prefix,
+        prefix_file,
+        data_base: pos as u64,
+        configs_by_dir,
+    })
+}
+
+pub fn inspect_pbo(path: &Path) -> Option<PboMeta> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let max_hdr = file_len.min(MAX_HEADER_BYTES as u64) as usize;
+    let init_read = max_hdr.min(INITIAL_HEADER_BYTES);
+    let mut buf = vec![0u8; init_read];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+
+    let parsed = match parse_pbo_header(&buf) {
+        HeaderParseResult::Complete(p) => p,
+        HeaderParseResult::NeedMore if buf.len() < max_hdr => {
+            let old_len = buf.len();
+            buf.resize(max_hdr, 0);
+            let mut filled = old_len;
+            while filled < max_hdr {
+                let got = file.read(&mut buf[filled..]).ok()?;
+                if got == 0 {
+                    break;
+                }
+                filled += got;
+            }
+            buf.truncate(filled);
+            match parse_pbo_header(&buf) {
+                HeaderParseResult::Complete(p) => p,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    let data_base = parsed.data_base;
     let read_entry = |f: &mut File, rel: u64, len: usize| -> Option<Vec<u8>> {
         let abs = data_base.checked_add(rel)?;
         if abs.checked_add(len as u64)? > file_len {
@@ -537,28 +891,74 @@ pub fn inspect_pbo(path: &Path) -> Option<PboMeta> {
         Some(out)
     };
 
+    let mut prefix = parsed.prefix;
     if prefix.is_none() {
-        if let Some((rel, len)) = prefix_file {
+        if let Some((rel, len)) = parsed.prefix_file {
             if let Some(bytes) = read_entry(&mut file, rel, len) {
                 prefix = normalize_prefix(&String::from_utf8_lossy(&bytes));
             }
         }
     }
 
-    let (mut patches, mut required_addons) = (Vec::new(), Vec::new());
-    if let Some((rel, len)) = config_bin {
-        if let Some(bytes) = read_entry(&mut file, rel, len) {
+    let dirs: Vec<(Vec<ConfigEntryLoc>, Vec<ConfigEntryLoc>)> =
+        parsed.configs_by_dir.into_values().collect();
+    let mut has_valid_bin = vec![false; dirs.len()];
+    let mut bin_reads: Vec<(usize, ConfigEntryLoc)> = Vec::new();
+    for (dir_idx, (bins, _)) in dirs.iter().enumerate() {
+        for &loc in bins {
+            bin_reads.push((dir_idx, loc));
+        }
+    }
+    bin_reads.sort_unstable_by_key(|&(_, loc)| loc.rel);
+
+    let mut patches = Vec::new();
+    let mut required_addons = Vec::new();
+    let mut bytes_used = 0usize;
+
+    let read_config_bytes = |f: &mut File, loc: ConfigEntryLoc, budget: &mut usize| -> Option<Vec<u8>> {
+        let est = loc.disk_size.max(loc.orig_size);
+        if budget.saturating_add(est) > MAX_TOTAL_CONFIG_BYTES {
+            return None;
+        }
+        let raw = read_entry(f, loc.rel, loc.disk_size)?;
+        let decoded = if loc.compressed {
+            decompress_pbo_lzss(&raw, loc.orig_size)?
+        } else {
+            raw
+        };
+        *budget = budget.saturating_add(decoded.len());
+        Some(decoded)
+    };
+
+    for (dir_idx, loc) in bin_reads {
+        let Some(bytes) = read_config_bytes(&mut file, loc, &mut bytes_used) else {
+            continue;
+        };
+        if bytes.len() >= 4 && &bytes[0..4] == b"\x00raP" {
             let (p, r) = parse_rap_cfg_patches(&bytes);
-            patches = p;
-            required_addons = r;
+            patches.extend(p);
+            required_addons.extend(r);
+            has_valid_bin[dir_idx] = true;
         }
-    } else if let Some((rel, len)) = config_cpp {
-        if let Some(bytes) = read_entry(&mut file, rel, len) {
-            let text = String::from_utf8_lossy(&bytes);
-            let (p, r) = parse_cpp_cfg_patches(&text);
-            patches = p;
-            required_addons = r;
+    }
+
+    let mut cpp_reads: Vec<ConfigEntryLoc> = Vec::new();
+    for (dir_idx, (_, cpps)) in dirs.into_iter().enumerate() {
+        if has_valid_bin[dir_idx] {
+            continue;
         }
+        cpp_reads.extend(cpps);
+    }
+    cpp_reads.sort_unstable_by_key(|loc| loc.rel);
+
+    for loc in cpp_reads {
+        let Some(bytes) = read_config_bytes(&mut file, loc, &mut bytes_used) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let (p, r) = parse_cpp_cfg_patches(&text);
+        patches.extend(p);
+        required_addons.extend(r);
     }
 
     for p in &mut patches {
@@ -709,9 +1109,11 @@ fn is_vanilla_addon(addon: &str) -> bool {
 pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
     let mut all_providers: FxHashMap<String, (usize, String)> = FxHashMap::default();
     let mut loaded_providers: FxHashMap<String, (usize, String)> = FxHashMap::default();
-    let mut prefix_owners: FxHashMap<String, (usize, String)> = FxHashMap::default();
-    let mut patch_owners: FxHashMap<String, (usize, String)> = FxHashMap::default();
-    let mut collided_pairs: FxHashSet<(usize, usize)> = FxHashSet::default();
+    let mut prefix_order: Vec<String> = Vec::new();
+    let mut prefix_claimants: FxHashMap<String, Vec<(usize, String)>> = FxHashMap::default();
+    let mut patch_order: Vec<String> = Vec::new();
+    let mut patch_claimants: FxHashMap<String, Vec<(usize, String)>> = FxHashMap::default();
+    let mut prefix_collided_pairs: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut issues = Vec::new();
     let mut mod_warnings: FxHashMap<usize, Vec<String>> = FxHashMap::default();
     let mut scanned_mods = 0usize;
@@ -742,7 +1144,7 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
         }
     }
 
-    // Pass 2: collisions among enabled mods.
+    // Pass 2: group prefix and patch collisions across enabled mods (deduped per mod).
     for (idx, m) in mods.iter().enumerate() {
         if !m.enabled {
             continue;
@@ -752,58 +1154,156 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
         };
         for pbo in &info.pbos {
             if let Some(prefix) = &pbo.prefix {
-                if let Some((other_idx, other_name)) = prefix_owners.get(prefix) {
-                    if *other_idx != idx {
-                        let pair = ((*other_idx).min(idx), (*other_idx).max(idx));
-                        if collided_pairs.insert(pair) {
-                            let msg = format!(
-                                "PBO prefix conflict \"{prefix}\" with \"{other_name}\""
-                            );
-                            mod_warnings.entry(idx).or_default().push(msg.clone());
-                            mod_warnings
-                                .entry(*other_idx)
-                                .or_default()
-                                .push(format!("PBO prefix conflict \"{prefix}\" with \"{}\"", m.display));
-                            issues.push(ModIssue::PrefixCollision {
-                                prefix: prefix.clone(),
-                                mod_a: (*other_idx, other_name.clone()),
-                                mod_b: (idx, m.display.clone()),
-                            });
-                        }
-                    }
-                } else {
-                    prefix_owners.insert(prefix.clone(), (idx, m.display.clone()));
+                let entry = prefix_claimants.entry(prefix.clone()).or_insert_with(|| {
+                    prefix_order.push(prefix.clone());
+                    Vec::new()
+                });
+                if !entry.iter().any(|(other_idx, _)| *other_idx == idx) {
+                    entry.push((idx, m.display.clone()));
                 }
             }
             for patch in &pbo.patches {
-                if let Some((other_idx, other_name)) = patch_owners.get(patch) {
-                    if *other_idx != idx {
-                        let pair = ((*other_idx).min(idx), (*other_idx).max(idx));
-                        if collided_pairs.insert(pair) {
-                            mod_warnings.entry(idx).or_default().push(format!(
-                                "Duplicate CfgPatches \"{patch}\" with \"{other_name}\""
-                            ));
-                            mod_warnings.entry(*other_idx).or_default().push(format!(
-                                "Duplicate CfgPatches \"{patch}\" with \"{}\"",
-                                m.display
-                            ));
-                            issues.push(ModIssue::PatchCollision {
-                                patch: patch.clone(),
-                                mod_a: (*other_idx, other_name.clone()),
-                                mod_b: (idx, m.display.clone()),
-                            });
-                        }
-                    }
-                } else {
-                    patch_owners.insert(patch.clone(), (idx, m.display.clone()));
+                let entry = patch_claimants.entry(patch.clone()).or_insert_with(|| {
+                    patch_order.push(patch.clone());
+                    Vec::new()
+                });
+                if !entry.iter().any(|(other_idx, _)| *other_idx == idx) {
+                    entry.push((idx, m.display.clone()));
                 }
             }
         }
     }
 
+    type CollisionGroups = FxHashMap<Vec<usize>, (Vec<String>, Vec<(usize, String)>)>;
+    let mut prefix_group_order: Vec<Vec<usize>> = Vec::new();
+    let mut prefix_groups: CollisionGroups = FxHashMap::default();
+    for prefix in prefix_order {
+        let Some(claimants) = prefix_claimants.remove(&prefix) else {
+            continue;
+        };
+        if claimants.len() < 2 {
+            continue;
+        }
+        for i in 0..claimants.len() {
+            for j in (i + 1)..claimants.len() {
+                let a = claimants[i].0;
+                let b = claimants[j].0;
+                prefix_collided_pairs.insert((a.min(b), a.max(b)));
+            }
+        }
+        let key: Vec<usize> = claimants.iter().map(|(i, _)| *i).collect();
+        let entry = prefix_groups.entry(key.clone()).or_insert_with(|| {
+            prefix_group_order.push(key);
+            (Vec::new(), claimants)
+        });
+        entry.0.push(prefix);
+    }
+
+    for key in prefix_group_order {
+        let Some((mut prefixes, claimants)) = prefix_groups.remove(&key) else {
+            continue;
+        };
+        prefixes.sort_unstable();
+        for &(midx, _) in &claimants {
+            let others: Vec<String> = claimants
+                .iter()
+                .filter(|(i, _)| *i != midx)
+                .map(|(_, n)| format!("\"{n}\""))
+                .collect();
+            let msg = if prefixes.len() == 1 {
+                format!(
+                    "PBO prefix conflict \"{}\" with {}",
+                    prefixes[0],
+                    others.join(", ")
+                )
+            } else {
+                format!(
+                    "{} PBO prefix conflicts (\"{}\", ...) with {}",
+                    prefixes.len(),
+                    prefixes[0],
+                    others.join(", ")
+                )
+            };
+            mod_warnings.entry(midx).or_default().push(msg);
+        }
+        issues.push(ModIssue::PrefixCollision {
+            prefixes,
+            mods: claimants,
+        });
+    }
+
+    let mut patch_group_order: Vec<Vec<usize>> = Vec::new();
+    let mut patch_groups: CollisionGroups = FxHashMap::default();
+    for patch in patch_order {
+        let Some(claimants) = patch_claimants.remove(&patch) else {
+            continue;
+        };
+        if claimants.len() < 2 {
+            continue;
+        }
+        let mut has_new_pair = false;
+        for i in 0..claimants.len() {
+            for j in (i + 1)..claimants.len() {
+                let a = claimants[i].0;
+                let b = claimants[j].0;
+                if !prefix_collided_pairs.contains(&(a.min(b), a.max(b))) {
+                    has_new_pair = true;
+                    break;
+                }
+            }
+            if has_new_pair {
+                break;
+            }
+        }
+        if !has_new_pair {
+            continue;
+        }
+        let key: Vec<usize> = claimants.iter().map(|(i, _)| *i).collect();
+        let entry = patch_groups.entry(key.clone()).or_insert_with(|| {
+            patch_group_order.push(key);
+            (Vec::new(), claimants)
+        });
+        entry.0.push(patch);
+    }
+
+    for key in patch_group_order {
+        let Some((mut patches, claimants)) = patch_groups.remove(&key) else {
+            continue;
+        };
+        patches.sort_unstable();
+        for &(midx, _) in &claimants {
+            let others: Vec<String> = claimants
+                .iter()
+                .filter(|(i, _)| *i != midx)
+                .map(|(_, n)| format!("\"{n}\""))
+                .collect();
+            let msg = if patches.len() == 1 {
+                format!(
+                    "Duplicate CfgPatches \"{}\" with {}",
+                    patches[0],
+                    others.join(", ")
+                )
+            } else {
+                format!(
+                    "{} duplicate CfgPatches classes (\"{}\", ...) with {}",
+                    patches.len(),
+                    patches[0],
+                    others.join(", ")
+                )
+            };
+            mod_warnings.entry(midx).or_default().push(msg);
+        }
+        issues.push(ModIssue::PatchCollision {
+            patches,
+            mods: claimants,
+        });
+    }
+
     // Pass 3: missing dependencies and load-order issues for enabled mods.
     let mut reported_missing: FxHashSet<(usize, String)> = FxHashSet::default();
     let mut reported_order: FxHashSet<(usize, usize)> = FxHashSet::default();
+    let mut seen_dep_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+    let mut dep_edges: Vec<(usize, usize)> = Vec::new();
     for (idx, m) in mods.iter().enumerate() {
         if !m.enabled {
             continue;
@@ -824,6 +1324,9 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
                 }
                 match loaded_providers.get(addon) {
                     Some((dep_idx, dep_name)) => {
+                        if *dep_idx != idx && seen_dep_edges.insert((*dep_idx, idx)) {
+                            dep_edges.push((*dep_idx, idx));
+                        }
                         if *dep_idx > idx && reported_order.insert((idx, *dep_idx)) {
                             mod_warnings.entry(idx).or_default().push(format!(
                                 "Loads before dependency \"{dep_name}\" ({addon})"
@@ -863,49 +1366,116 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
     ModGraphReport {
         issues,
         mod_warnings,
+        dep_edges,
         scanned_mods,
         scanned_pbos,
     }
 }
 
-/// Computes a new order for enabled mod indices so dependencies precede dependents.
-/// Bounded passes prevent infinite loops on circular dependencies.
+fn reach_unvisited(start: usize, graph: &[Vec<usize>], visited: &[bool]) -> FxHashSet<usize> {
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![start];
+    seen.insert(start);
+    while let Some(u) = stack.pop() {
+        for &v in &graph[u] {
+            if !visited[v] && seen.insert(v) {
+                stack.push(v);
+            }
+        }
+    }
+    seen
+}
+
+/// Computes a new order for mod indices using stable Kahn topological sorting over the full
+/// enabled dependency graph, resolving multi-hop chains in one pass while preserving existing
+/// order for unrelated mods and emitting source SCCs cleanly on cycles.
 pub fn compute_reordered_indices(total_len: usize, report: &ModGraphReport) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..total_len).collect();
-    let edges: Vec<(usize, usize)> = report
-        .issues
-        .iter()
-        .filter_map(|i| match i {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    let identity: Vec<usize> = (0..total_len).collect();
+    if report.load_order_count() == 0 {
+        return identity;
+    }
+
+    let mut seen_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_len];
+    let mut radj: Vec<Vec<usize>> = vec![Vec::new(); total_len];
+    let mut in_degree: Vec<usize> = vec![0; total_len];
+    for (dep, user) in report.dep_edges.iter().copied().chain(
+        report.issues.iter().filter_map(|i| match i {
             ModIssue::LoadOrder {
                 mod_idx, dep_idx, ..
             } => Some((*dep_idx, *mod_idx)),
             _ => None,
-        })
-        .collect();
-    if edges.is_empty() {
-        return order;
+        }),
+    ) {
+        if dep < total_len && user < total_len && dep != user && seen_edges.insert((dep, user)) {
+            adj[dep].push(user);
+            radj[user].push(dep);
+            in_degree[user] += 1;
+        }
     }
-    let max_passes = edges.len().min(64);
-    for _ in 0..max_passes {
-        let mut changed = false;
-        for &(dep, user) in &edges {
-            let Some(pos_dep) = order.iter().position(|&x| x == dep) else {
+    if seen_edges.is_empty() {
+        return identity;
+    }
+
+    let mut ready: BinaryHeap<Reverse<usize>> = in_degree
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &deg)| (deg == 0).then_some(Reverse(i)))
+        .collect();
+    let mut visited = vec![false; total_len];
+    let mut out = Vec::with_capacity(total_len);
+
+    while out.len() < total_len {
+        if let Some(Reverse(u)) = ready.pop() {
+            if visited[u] {
                 continue;
+            }
+            visited[u] = true;
+            out.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    in_degree[v] = in_degree[v].saturating_sub(1);
+                    if in_degree[v] == 0 {
+                        ready.push(Reverse(v));
+                    }
+                }
+            }
+        } else {
+            // Genuine cycle: locate a source SCC (no unvisited ancestors outside itself)
+            // so downstream dependents always wait until the whole cycle is emitted.
+            let Some(mut cand) = visited.iter().position(|&v| !v) else {
+                break;
             };
-            let Some(pos_user) = order.iter().position(|&x| x == user) else {
-                continue;
+            let scc: Vec<usize> = loop {
+                let fwd = reach_unvisited(cand, &adj, &visited);
+                let bwd = reach_unvisited(cand, &radj, &visited);
+                if let Some(&pred) = bwd.iter().filter(|&&u| !fwd.contains(&u)).min() {
+                    cand = pred;
+                    continue;
+                }
+                let mut comp: Vec<usize> = bwd.into_iter().collect();
+                comp.sort_unstable();
+                break comp;
             };
-            if pos_dep > pos_user {
-                let item = order.remove(pos_dep);
-                order.insert(pos_user, item);
-                changed = true;
+            for &u in &scc {
+                visited[u] = true;
+                out.push(u);
+            }
+            for &u in &scc {
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        in_degree[v] = in_degree[v].saturating_sub(1);
+                        if in_degree[v] == 0 {
+                            ready.push(Reverse(v));
+                        }
+                    }
+                }
             }
         }
-        if !changed {
-            break;
-        }
     }
-    order
+    out
 }
 
 #[cfg(test)]
@@ -957,26 +1527,75 @@ mod tests {
         out
     }
 
-    fn write_pbo(path: &Path, prefix: &str, entry_name: &str, body: &[u8]) {
+    fn write_pbo_entries(path: &Path, prefix: &str, entries: &[(&str, u32, u32, &[u8])]) {
         let mut pbo = Vec::new();
-        // srev header
         pbo.push(0);
         pbo.extend_from_slice(&PBO_EXT_METHOD.to_le_bytes());
         pbo.extend_from_slice(&[0u8; 16]);
         push_cstr(&mut pbo, "prefix");
         push_cstr(&mut pbo, prefix);
         pbo.push(0);
-        // entry header
-        push_cstr(&mut pbo, entry_name);
-        pbo.extend_from_slice(&0u32.to_le_bytes()); // method=0
-        pbo.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        pbo.extend_from_slice(&0u32.to_le_bytes());
-        pbo.extend_from_slice(&0u32.to_le_bytes());
-        pbo.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        // terminator
+        for &(entry_name, method, orig_size, body) in entries {
+            push_cstr(&mut pbo, entry_name);
+            pbo.extend_from_slice(&method.to_le_bytes());
+            pbo.extend_from_slice(&orig_size.to_le_bytes());
+            pbo.extend_from_slice(&0u32.to_le_bytes());
+            pbo.extend_from_slice(&0u32.to_le_bytes());
+            pbo.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        }
         pbo.extend_from_slice(&[0u8; 21]);
-        pbo.extend_from_slice(body);
+        for &(_, _, _, body) in entries {
+            pbo.extend_from_slice(body);
+        }
         fs::write(path, pbo).unwrap();
+    }
+
+    fn write_pbo(path: &Path, prefix: &str, entry_name: &str, body: &[u8]) {
+        write_pbo_entries(path, prefix, &[(entry_name, 0, body.len() as u32, body)]);
+    }
+
+    fn encode_pbo_lzss_test(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < data.len() {
+            let flag_pos = out.len();
+            out.push(0);
+            let mut flags = 0u8;
+            for bit in 0..8 {
+                if i >= data.len() {
+                    break;
+                }
+                // Use a back-reference when a 4+ byte match exists in the recent window.
+                let mut best_off = 0usize;
+                let mut best_len = 0usize;
+                let win_start = i.saturating_sub(255);
+                for j in win_start..i {
+                    let mut mlen = 0usize;
+                    while mlen < 18 && i + mlen < data.len() && data[j + mlen] == data[i + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen >= 4 && mlen > best_len {
+                        best_off = i - j;
+                        best_len = mlen;
+                    }
+                }
+                if best_len >= 3 {
+                    let b1 = (best_off & 0xFF) as u8;
+                    let b2 = (((best_off >> 8) & 0x0F) << 4 | (best_len - 3)) as u8;
+                    out.push(b1);
+                    out.push(b2);
+                    i += best_len;
+                } else {
+                    flags |= 1 << bit;
+                    out.push(data[i]);
+                    i += 1;
+                }
+            }
+            out[flag_pos] = flags;
+        }
+        let chk = data.iter().fold(0u32, |a, &b| a.wrapping_add(b as u32));
+        out.extend_from_slice(&chk.to_le_bytes());
+        out
     }
 
     #[test]
@@ -1051,7 +1670,8 @@ mod tests {
         )));
         assert!(report.issues.iter().any(|i| matches!(
             i,
-            ModIssue::PrefixCollision { prefix, .. } if prefix == r"myteam\modb"
+            ModIssue::PrefixCollision { prefixes, mods }
+            if prefixes.len() == 1 && prefixes[0] == r"myteam\modb" && mods.len() == 2
         )));
         assert!(!report.issues.iter().any(|i| matches!(
             i,
@@ -1061,6 +1681,241 @@ mod tests {
         let fixed = compute_reordered_indices(inputs.len(), &report);
         assert_eq!(fixed[0], 1); // ModB moved before ModA
         assert_eq!(fixed[1], 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subfolder_config_bin_self_provides_stub_dependency() {
+        let root = std::env::temp_dir().join(format!("dayz-graph-subcfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let addons = root.join("@MMG/addons");
+        fs::create_dir_all(&addons).unwrap();
+        let main_cfg = build_rap_config("MMG_Storage", &["DZ_Data", "CodeLock"]);
+        let stub_cfg = build_rap_config("CodeLock", &[]);
+        write_pbo_entries(
+            &addons.join("mmg_storage.pbo"),
+            r"MMG\Storage",
+            &[
+                ("config.bin", 0, main_cfg.len() as u32, &main_cfg),
+                (
+                    r"scripts\dependency\config.bin",
+                    0,
+                    stub_cfg.len() as u32,
+                    &stub_cfg,
+                ),
+            ],
+        );
+        let inputs = vec![ModScanInput {
+            path: root.join("@MMG").display().to_string(),
+            display: "MMG Base Storage".into(),
+            enabled: true,
+        }];
+        let cache = scan_mods_parallel(&inputs, &root, &ModGraphCache::default());
+        let report = analyze(&inputs, &cache);
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| matches!(i, ModIssue::MissingDependency { .. })),
+            "unexpected missing deps: {:?}",
+            report.issues
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpp_parser_ignores_comments_and_ifdef_optional_deps() {
+        let cpp = r#"
+class CfgPatches {
+    class MyMod_Patch {
+        units[] = {};
+        requiredAddons[] = {
+            // "Backpack_1"
+            /* "FakeDep" */
+            "RealDep",
+#ifdef MuchCarKey
+            "MuchCarKey",
+#endif
+#if 1
+            "IfBlockDep",
+#endif
+#ifndef MY_GUARD
+            "GuardDep",
+#endif
+            "Another//NotComment"
+        };
+        note = "class NotAPatch { requiredAddons[] = {\"No\"}; }";
+    };
+};
+"#;
+        let (patches, required) = parse_cpp_cfg_patches(cpp);
+        assert_eq!(patches, vec!["MyMod_Patch"]);
+        let lower: Vec<String> = required.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(lower, vec!["realdep", "guarddep", "another//notcomment"]);
+    }
+
+    #[test]
+    fn prefers_config_bin_over_sibling_config_cpp() {
+        let root = std::env::temp_dir().join(format!("dayz-graph-prefbin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let addons = root.join("@Fish/addons");
+        fs::create_dir_all(&addons).unwrap();
+        let bin_cfg = build_rap_config("gebsTools", &["DZ_Gear_Tools"]);
+        let cpp_cfg = br#"class CfgPatches { class gebsTools { requiredAddons[] = { "Backpack_1" }; }; };"#;
+        write_pbo_entries(
+            &addons.join("gebsfish.pbo"),
+            r"gebsfish",
+            &[
+                (r"data\tools\config.bin", 0, bin_cfg.len() as u32, &bin_cfg),
+                (r"data\tools\config.cpp", 0, cpp_cfg.len() as u32, cpp_cfg),
+            ],
+        );
+        let meta = inspect_pbo(&addons.join("gebsfish.pbo")).unwrap();
+        assert_eq!(meta.patches, vec!["gebstools"]);
+        assert_eq!(meta.required_addons, vec!["dz_gear_tools"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decompresses_lzss_compressed_config_bin() {
+        let root = std::env::temp_dir().join(format!("dayz-graph-lzss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let addons = root.join("@Comp/addons");
+        fs::create_dir_all(&addons).unwrap();
+        let raw_cfg = build_rap_config("Compressed_Patch", &["DZ_Data", "DZ_Data", "SomeDep"]);
+        let cprs = encode_pbo_lzss_test(&raw_cfg);
+        write_pbo_entries(
+            &addons.join("comp.pbo"),
+            r"comp\mod",
+            &[("config.bin", PBO_CPRS_METHOD, raw_cfg.len() as u32, &cprs)],
+        );
+        let meta = inspect_pbo(&addons.join("comp.pbo")).unwrap();
+        assert_eq!(meta.patches, vec!["compressed_patch"]);
+        assert_eq!(meta.required_addons, vec!["dz_data", "somedep"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn groups_multi_mod_prefix_collision_and_dedups_patch_collision() {
+        let root = std::env::temp_dir().join(format!("dayz-graph-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let names = ["Mod1", "Mod2", "Mod3", "Mod4"];
+        let mut inputs = Vec::new();
+        for (i, nm) in names.iter().enumerate() {
+            let ad = root.join(format!("@{nm}/addons"));
+            fs::create_dir_all(&ad).unwrap();
+            let shared = build_rap_config("Shared_Patch", &[]);
+            write_pbo(&ad.join("shared.pbo"), "shared_assets", "config.bin", &shared);
+            if i == 0 || i == 2 {
+                let weather = build_rap_config("Weather_Patch", &[]);
+                write_pbo(&ad.join("weather.pbo"), "shared_weather", "config.bin", &weather);
+                let sky = build_rap_config("WeatherSky_Patch", &[]);
+                write_pbo(&ad.join("sky.pbo"), "shared_weather_sky", "config.bin", &sky);
+            }
+            inputs.push(ModScanInput {
+                path: root.join(format!("@{nm}")).display().to_string(),
+                display: (*nm).to_owned(),
+                enabled: true,
+            });
+        }
+        let cache = scan_mods_parallel(&inputs, &root, &ModGraphCache::default());
+        let report = analyze(&inputs, &cache);
+        let prefix_cols: Vec<_> = report
+            .issues
+            .iter()
+            .filter_map(|i| match i {
+                ModIssue::PrefixCollision { prefixes, mods } => {
+                    Some((prefixes.clone(), mods.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        let patch_cols = report
+            .issues
+            .iter()
+            .filter(|i| matches!(i, ModIssue::PatchCollision { .. }))
+            .count();
+        assert_eq!(
+            prefix_cols,
+            vec![
+                (vec!["shared_assets".to_owned()], 4),
+                (
+                    vec!["shared_weather".to_owned(), "shared_weather_sky".to_owned()],
+                    2
+                ),
+            ]
+        );
+        assert_eq!(patch_cols, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reorders_transitive_chain_in_single_click() {
+        let root = std::env::temp_dir().join(format!("dayz-graph-chain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let specs = [
+            ("Unrelated", "Unrelated_Patch", &[][..]),
+            ("ModC", "ModC_Patch", &["ModB_Patch"][..]),
+            ("ModA", "ModA_Patch", &[][..]),
+            ("ModB", "ModB_Patch", &["ModA_Patch"][..]),
+        ];
+        let mut inputs = Vec::new();
+        for (name, patch, reqs) in specs {
+            let ad = root.join(format!("@{name}/addons"));
+            fs::create_dir_all(&ad).unwrap();
+            let cfg = build_rap_config(patch, reqs);
+            write_pbo(&ad.join("mod.pbo"), name, "config.bin", &cfg);
+            inputs.push(ModScanInput {
+                path: root.join(format!("@{name}")).display().to_string(),
+                display: name.to_owned(),
+                enabled: true,
+            });
+        }
+        let cache = scan_mods_parallel(&inputs, &root, &ModGraphCache::default());
+        let report = analyze(&inputs, &cache);
+        assert_eq!(report.load_order_count(), 1); // Only ModB -> ModC violated initially.
+        let new_order = compute_reordered_indices(inputs.len(), &report);
+        let reordered: Vec<ModScanInput> = new_order.into_iter().map(|i| inputs[i].clone()).collect();
+        let after = analyze(&reordered, &cache);
+        assert_eq!(after.load_order_count(), 0, "remaining: {:?}", after.issues);
+        let pos = |n: &str| reordered.iter().position(|m| m.display == n).unwrap();
+        assert_eq!(pos("Unrelated"), 0);
+        assert!(pos("ModA") < pos("ModB"));
+        assert!(pos("ModB") < pos("ModC"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reorder_handles_circular_dependency_without_dropping_mods() {
+        let root = std::env::temp_dir().join(format!("dayz-graph-cycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let specs = [
+            ("ModZ", "ModZ_Patch", &["ModX_Patch"][..]),
+            ("ModX", "ModX_Patch", &["ModY_Patch"][..]),
+            ("ModY", "ModY_Patch", &["ModX_Patch"][..]),
+        ];
+        let mut inputs = Vec::new();
+        for (name, patch, reqs) in specs {
+            let ad = root.join(format!("@{name}/addons"));
+            fs::create_dir_all(&ad).unwrap();
+            let cfg = build_rap_config(patch, reqs);
+            write_pbo(&ad.join("mod.pbo"), name, "config.bin", &cfg);
+            inputs.push(ModScanInput {
+                path: root.join(format!("@{name}")).display().to_string(),
+                display: name.to_owned(),
+                enabled: true,
+            });
+        }
+        let cache = scan_mods_parallel(&inputs, &root, &ModGraphCache::default());
+        let report = analyze(&inputs, &cache);
+        let new_order = compute_reordered_indices(inputs.len(), &report);
+        let mut sorted = new_order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2]);
+        let reordered: Vec<ModScanInput> = new_order.into_iter().map(|i| inputs[i].clone()).collect();
+        let pos = |n: &str| reordered.iter().position(|m| m.display == n).unwrap();
+        assert!(pos("ModX") < pos("ModZ"));
+        assert!(pos("ModY") < pos("ModZ"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1095,6 +1950,144 @@ mod tests {
         );
         for issue in report.issues.iter().take(15) {
             println!("  {issue:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "Read-only audit across all local and Workshop DayZ mods"]
+    fn real_all_installed_mods_graph_audit() {
+        let game = crate::locator::GamePaths::locate().unwrap().game_dir;
+        let mut inputs = Vec::new();
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let lj = PathBuf::from(local_app)
+                .join("DayZ Launcher")
+                .join("Local.json");
+            if let Ok(raw) = fs::read_to_string(lj) {
+                let trimmed = raw.trim_start_matches('\u{feff}');
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(arr) = val.get("knownLocalMods").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(p) = item.as_str() {
+                                let pb = PathBuf::from(p);
+                                if pb.is_dir() {
+                                    let name = pb
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(p)
+                                        .to_owned();
+                                    inputs.push(ModScanInput {
+                                        path: p.to_owned(),
+                                        display: name,
+                                        enabled: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ws = game
+            .parent()
+            .and_then(Path::parent)
+            .map(|steamapps| steamapps.join("workshop").join("content").join("221100"))
+            .unwrap_or_else(|| crate::cleaner::workshop_root(&game).unwrap());
+        if let Ok(entries) = fs::read_dir(&ws) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for path in dirs {
+                if !path.is_dir() {
+                    continue;
+                }
+                let mut name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Ok(meta) = fs::read_to_string(path.join("meta.cpp")) {
+                    for line in meta.lines() {
+                        let t = line.trim();
+                        if let Some(rest) = t.strip_prefix("name") {
+                            let rest = rest.trim_start().strip_prefix('=').unwrap_or("").trim();
+                            if let Some(q) = rest.strip_prefix('"') {
+                                if let Some(end) = q.find('"') {
+                                    name = q[..end].to_owned();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                inputs.push(ModScanInput {
+                    path: path.display().to_string(),
+                    display: name,
+                    enabled: true,
+                });
+            }
+        }
+        let t = std::time::Instant::now();
+        let cache = scan_mods_parallel(&inputs, &game, &ModGraphCache::default());
+        let scan_ms = t.elapsed();
+        let t2 = std::time::Instant::now();
+        let report = analyze(&inputs, &cache);
+        let analyze_us = t2.elapsed();
+        let (mut missing, mut order, mut prefix_c, mut patch_c) = (0usize, 0usize, 0usize, 0usize);
+        for i in &report.issues {
+            match i {
+                ModIssue::MissingDependency { .. } => missing += 1,
+                ModIssue::LoadOrder { .. } => order += 1,
+                ModIssue::PrefixCollision { .. } => prefix_c += 1,
+                ModIssue::PatchCollision { .. } => patch_c += 1,
+            }
+        }
+        println!(
+            "ALL MODS AUDIT: scanned {} mods ({} PBOs) in {scan_ms:?}; analyzed in {analyze_us:?}; total={} (missing={missing}, order={order}, prefix={prefix_c}, patch={patch_c})",
+            report.scanned_mods,
+            report.scanned_pbos,
+            report.issues.len()
+        );
+        for i in &report.issues {
+            match i {
+                ModIssue::PrefixCollision { prefixes, mods } => {
+                    let names: Vec<&str> = mods.iter().map(|(_, n)| n.as_str()).collect();
+                    let sample: Vec<&str> = prefixes.iter().take(3).map(String::as_str).collect();
+                    let extra = prefixes.len().saturating_sub(sample.len());
+                    if extra > 0 {
+                        println!(
+                            "  PrefixCollision {{ count={}, sample={sample:?} (+{extra} more), mods={names:?} }}",
+                            prefixes.len()
+                        );
+                    } else {
+                        println!("  PrefixCollision {{ prefixes={prefixes:?}, mods={names:?} }}");
+                    }
+                }
+                ModIssue::PatchCollision { patches, mods } => {
+                    let names: Vec<&str> = mods.iter().map(|(_, n)| n.as_str()).collect();
+                    let sample: Vec<&str> = patches.iter().take(3).map(String::as_str).collect();
+                    let extra = patches.len().saturating_sub(sample.len());
+                    if extra > 0 {
+                        println!(
+                            "  PatchCollision {{ count={}, sample={sample:?} (+{extra} more), mods={names:?} }}",
+                            patches.len()
+                        );
+                    } else {
+                        println!("  PatchCollision {{ patches={patches:?}, mods={names:?} }}");
+                    }
+                }
+                other => println!("  {other:?}"),
+            }
+        }
+        let new_order = compute_reordered_indices(inputs.len(), &report);
+        let reordered: Vec<ModScanInput> = new_order.into_iter().map(|i| inputs[i].clone()).collect();
+        let after = analyze(&reordered, &cache);
+        println!(
+            "POST-REORDER (1 click): order={} (was {order})",
+            after.load_order_count()
+        );
+        for i in &after.issues {
+            if matches!(i, ModIssue::LoadOrder { .. }) {
+                println!("  REMAINING: {i:?}");
+            }
         }
     }
 }

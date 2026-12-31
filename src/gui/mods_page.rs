@@ -1980,8 +1980,144 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                         );
                         return;
                     }
+                    fn format_conflict_mods(
+                        mods: &[(usize, String)],
+                        two_fmt: fn(&str, &str) -> String,
+                        many_prefix: &str,
+                    ) -> (String, Option<String>) {
+                        if mods.len() == 2 {
+                            return (two_fmt(&mods[0].1, &mods[1].1), None);
+                        }
+                        let full = mods
+                            .iter()
+                            .map(|(_, n)| format!("\"{n}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let mut shown: Vec<String> = Vec::new();
+                        let mut len_acc = many_prefix.len();
+                        for (_, n) in mods {
+                            let part = format!("\"{n}\"");
+                            let extra = part.len() + if shown.is_empty() { 0 } else { 2 };
+                            if shown.len() >= 2 && (shown.len() >= 3 || len_acc + extra > 90) {
+                                break;
+                            }
+                            len_acc += extra;
+                            shown.push(part);
+                        }
+                        let remaining = mods.len().saturating_sub(shown.len());
+                        let subtitle = if remaining > 0 {
+                            format!("{many_prefix}{} (+{remaining} more)", shown.join(", "))
+                        } else {
+                            format!("{many_prefix}{}", shown.join(", "))
+                        };
+                        (subtitle, (mods.len() > 2).then_some(full))
+                    }
+                    fn format_item_preview(items: &[String], max_items: usize) -> String {
+                        let shown: Vec<String> = items
+                            .iter()
+                            .take(max_items)
+                            .map(|s| format!("\"{s}\""))
+                            .collect();
+                        let extra = items.len().saturating_sub(shown.len());
+                        if extra > 0 {
+                            format!("{}… (+{extra} more)", shown.join(", "))
+                        } else {
+                            shown.join(", ")
+                        }
+                    }
+                    struct CollisionLabels {
+                        singular_title: &'static str,
+                        plural_title: &'static str,
+                        two_singular_fmt: fn(&str, &str) -> String,
+                        many_singular_prefix: &'static str,
+                        hover_mods_heading: &'static str,
+                        hover_items_heading: &'static str,
+                    }
+                    fn render_collision_row(
+                        ui: &mut egui::Ui,
+                        row_r: Rect,
+                        row_resp: egui::Response,
+                        items: &[String],
+                        mods: &[(usize, String)],
+                        labels: CollisionLabels,
+                    ) {
+                        let (title, subtitle, hover) = if items.len() == 1 {
+                            let item = &items[0];
+                            let title = if mods.len() > 2 {
+                                format!(
+                                    "{}: \"{item}\" ({} mods)",
+                                    labels.singular_title,
+                                    mods.len()
+                                )
+                            } else {
+                                format!("{}: \"{item}\"", labels.singular_title)
+                            };
+                            let (subtitle, full_mods) = format_conflict_mods(
+                                mods,
+                                labels.two_singular_fmt,
+                                labels.many_singular_prefix,
+                            );
+                            let hover = full_mods.map(|full| {
+                                format!("{} \"{item}\":\n{full}", labels.hover_mods_heading)
+                            });
+                            (title, subtitle, hover)
+                        } else {
+                            let title = if mods.len() > 2 {
+                                format!(
+                                    "{}: {} shared ({} mods)",
+                                    labels.plural_title,
+                                    items.len(),
+                                    mods.len()
+                                )
+                            } else {
+                                format!("{}: {} shared", labels.plural_title, items.len())
+                            };
+                            let (short_mods, full_mods_opt) = format_conflict_mods(
+                                mods,
+                                |a, b| format!("Both \"{a}\" and \"{b}\""),
+                                "",
+                            );
+                            let full_mods = full_mods_opt.unwrap_or_else(|| {
+                                mods.iter()
+                                    .map(|(_, n)| format!("\"{n}\""))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            });
+                            let extra = items.len().saturating_sub(1);
+                            let subtitle = if mods.len() == 2 {
+                                format!("{short_mods} share \"{}\" (+{extra} more)", items[0])
+                            } else {
+                                format!("{short_mods} (\"{}\", +{extra} more)", items[0])
+                            };
+                            let hover = format!(
+                                "Mods:\n{full_mods}\n\n{}:\n{}",
+                                labels.hover_items_heading,
+                                format_item_preview(items, 16)
+                            );
+                            (title, subtitle, Some(hover))
+                        };
+                        text(
+                            ui,
+                            row_r.left() + 10.,
+                            row_r.center().y - 8.,
+                            title,
+                            13.,
+                            Color32::from_rgb(0xFF, 0x99, 0x44),
+                        );
+                        text(
+                            ui,
+                            row_r.left() + 10.,
+                            row_r.center().y + 9.,
+                            subtitle,
+                            12.,
+                            MUTED,
+                        );
+                        if let Some(tip) = hover {
+                            row_resp.on_hover_text(tip);
+                        }
+                    }
                     for (idx, issue) in app.mod_graph_report.issues.iter().enumerate() {
-                        let (row_r, _) =
+                        let (row_r, row_resp) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
                         ui.painter().rect_filled(
                             row_r.shrink2(vec2(0., 2.)),
@@ -2059,48 +2195,42 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                     fix_single = Some((*dep_idx, *mod_idx));
                                 }
                             }
-                            crate::mod_graph::ModIssue::PrefixCollision {
-                                prefix,
-                                mod_a,
-                                mod_b,
-                            } => {
-                                text(
+                            crate::mod_graph::ModIssue::PrefixCollision { prefixes, mods } => {
+                                render_collision_row(
                                     ui,
-                                    row_r.left() + 10.,
-                                    row_r.center().y - 8.,
-                                    format!("PBO prefix conflict: \"{}\"", prefix),
-                                    13.,
-                                    Color32::from_rgb(0xFF, 0x99, 0x44),
-                                );
-                                text(
-                                    ui,
-                                    row_r.left() + 10.,
-                                    row_r.center().y + 9.,
-                                    format!("Both \"{}\" and \"{}\" claim this prefix", mod_a.1, mod_b.1),
-                                    12.,
-                                    MUTED,
+                                    row_r,
+                                    row_resp,
+                                    prefixes,
+                                    mods,
+                                    CollisionLabels {
+                                        singular_title: "PBO prefix conflict",
+                                        plural_title: "PBO prefix conflicts",
+                                        two_singular_fmt: |a, b| {
+                                            format!("Both \"{a}\" and \"{b}\" claim this prefix")
+                                        },
+                                        many_singular_prefix: "Claimed by ",
+                                        hover_mods_heading: "Mods claiming",
+                                        hover_items_heading: "Shared prefixes",
+                                    },
                                 );
                             }
-                            crate::mod_graph::ModIssue::PatchCollision {
-                                patch,
-                                mod_a,
-                                mod_b,
-                            } => {
-                                text(
+                            crate::mod_graph::ModIssue::PatchCollision { patches, mods } => {
+                                render_collision_row(
                                     ui,
-                                    row_r.left() + 10.,
-                                    row_r.center().y - 8.,
-                                    format!("Duplicate CfgPatches class: \"{}\"", patch),
-                                    13.,
-                                    Color32::from_rgb(0xFF, 0x99, 0x44),
-                                );
-                                text(
-                                    ui,
-                                    row_r.left() + 10.,
-                                    row_r.center().y + 9.,
-                                    format!("Declared in both \"{}\" and \"{}\"", mod_a.1, mod_b.1),
-                                    12.,
-                                    MUTED,
+                                    row_r,
+                                    row_resp,
+                                    patches,
+                                    mods,
+                                    CollisionLabels {
+                                        singular_title: "Duplicate CfgPatches class",
+                                        plural_title: "Duplicate CfgPatches classes",
+                                        two_singular_fmt: |a, b| {
+                                            format!("Declared in both \"{a}\" and \"{b}\"")
+                                        },
+                                        many_singular_prefix: "Declared in ",
+                                        hover_mods_heading: "Mods declaring",
+                                        hover_items_heading: "Shared classes",
+                                    },
                                 );
                             }
                         }
