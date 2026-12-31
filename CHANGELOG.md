@@ -2,7 +2,7 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
-## Unreleased
+## v1.0.2 — Dummy-Proof Windows Installer
 - **Dummy-proof Windows installer (`installer/DayZLauncher.iss`, `build.rs`, `package.ps1`, `.github/workflows/ci.yml`):** Added a single-file, zero-UAC Inno Setup 6 installer (`DayZLauncher-Rust-Setup.exe`) installing per-user to `%LOCALAPPDATA%\Programs\DayZ Rust Launcher` with 2-click express defaults (`DisableDirPage`, `DisableProgramGroupPage`, `DisableReadyPage`), Steam/DayZ auto-detection welcome screen, automatic safe in-place upgrade (auto-closing any open or tray-minimized launcher), Desktop & Start Menu shortcuts, optional `dayz://` HKCU link checkbox, clean Apps & Features uninstaller (preserving user settings unless confirmed), branded wizard BMPs generated in `build.rs`, and CI packaging enforcement via `package.ps1 -RequireInstaller`.
 
 ## v1.0.1 — Zero-Waste Fast Modded Handshake, Workshop Sync & Large Download Reliability
