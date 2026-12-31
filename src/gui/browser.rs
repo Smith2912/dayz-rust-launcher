@@ -486,7 +486,7 @@ fn saved_lan(
             let Ok(ip) = s.ip.parse::<std::net::Ipv4Addr>() else {
                 return false;
             };
-            if !ip.is_private() {
+            if !ip.is_private() && !ip.is_loopback() {
                 return false;
             }
             let query_port = s
@@ -1426,5 +1426,26 @@ mod tests {
         assert_eq!(b.visible_with(&rows, "group:pvp played", ctx2), vec![0]);
         assert_eq!(b.visible_with(&rows, "col:squad", ctx2), vec![0]);
         assert!(b.visible_with(&rows, "group:rp", ctx2).is_empty());
+    }
+
+    #[test]
+    fn saved_lan_includes_loopback_servers() {
+        let local = ServerRow {
+            ip: "127.0.0.1".into(),
+            port: 2302,
+            query: "127.0.0.1:27016".into(),
+            name: Some("Local Dev".into()),
+            ..Default::default()
+        };
+        let public = ServerRow {
+            ip: "198.51.100.10".into(),
+            port: 2302,
+            query: "198.51.100.10:27016".into(),
+            name: Some("Public".into()),
+            ..Default::default()
+        };
+        let lan = saved_lan(&[local, public], |_| true);
+        assert_eq!(lan.len(), 1);
+        assert_eq!(lan[0].ip, "127.0.0.1");
     }
 }

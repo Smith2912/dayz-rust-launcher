@@ -14,6 +14,7 @@ pub(super) use sources::{
 pub(super) struct Required {
     pub name: String,
     pub id: Option<u64>,
+    pub local_path: Option<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ModDiff {
@@ -157,7 +158,60 @@ impl Requirements {
                 | ListStatus::Recovered { .. }
                 | ListStatus::Manifest { .. }
         ) && (self.status != ListStatus::Advertised || !self.items.is_empty())
-            && self.items.iter().all(|m| m.id.is_some())
+            && self
+                .items
+                .iter()
+                .all(|m| m.id.is_some() || m.local_path.is_some())
+    }
+}
+
+fn norm_mod_name(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('@')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Auto-match unpublished / local server mods (`id == None`) against discovered local mods.
+pub(super) fn resolve_local_mods(req: &mut Requirements, mod_list: &[mods_page::ModEntry]) {
+    let mut items: Vec<Required> = req.items.iter().cloned().collect();
+    let mut changed = false;
+    for item in &mut items {
+        if item.id.is_some() || item.local_path.is_some() {
+            continue;
+        }
+        let wanted = norm_mod_name(&item.name);
+        if wanted.is_empty() {
+            continue;
+        }
+        let local_hit = mod_list
+            .iter()
+            .filter(|m| m.steam_id.is_none() && !m.path.starts_with("steam:"))
+            .find(|m| m.match_names().iter().any(|n| n == &wanted));
+        let fallback_hit = local_hit.or_else(|| {
+            mod_list
+                .iter()
+                .filter(|m| !m.path.starts_with("steam:"))
+                .find(|m| m.match_names().iter().any(|n| n == &wanted))
+        });
+        if let Some(m) = fallback_hit {
+            item.local_path = Some(m.path.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        req.items = items.into();
+    }
+    if req.status == ListStatus::Incomplete
+        && !req.overflow
+        && !req.items.is_empty()
+        && req
+            .items
+            .iter()
+            .all(|m| m.id.is_some() || m.local_path.is_some())
+        && req.minimum.is_none_or(|min| req.items.len() >= min)
+    {
+        req.status = ListStatus::Complete;
     }
 }
 #[derive(Default)]
@@ -353,6 +407,7 @@ fn from_rules(row: &ServerRow, rules: &[Rule]) -> Result<Requirements, String> {
         items.push(Required {
             name: m.name.to_string(),
             id,
+            local_path: None,
         });
     }
     // ssq also reports truncation when only the signature or description
@@ -406,6 +461,7 @@ fn complete_list(
             items.push(Required {
                 name: format!("Workshop {id}"),
                 id: Some(id),
+                local_path: None,
             })
         }
     }
@@ -889,6 +945,7 @@ mod tests {
             .map(|(id, name)| Required {
                 id: Some(id),
                 name: name.into(),
+                local_path: None,
             })
             .collect();
         let mut updated = rustc_hash::FxHashSet::default();
@@ -910,6 +967,7 @@ mod tests {
             .map(|id| Required {
                 id: Some(id),
                 name: id.to_string(),
+                local_path: None,
             })
             .collect();
         let empty = compute_mod_diff(
@@ -920,5 +978,63 @@ mod tests {
         );
         assert!(empty.is_empty());
         assert!(empty.summary(1000 + 172_800).contains("Unchanged"));
+    }
+
+    #[test]
+    fn resolve_local_mods_matches_unpublished_server_mods_and_marks_ready() {
+        let mut req = Requirements {
+            items: vec![
+                Required {
+                    name: "CF".into(),
+                    id: Some(1559212036),
+                    local_path: None,
+                },
+                Required {
+                    name: "@MyDevMod".into(),
+                    id: None,
+                    local_path: None,
+                },
+                Required {
+                    name: "Custom Meta Title".into(),
+                    id: None,
+                    local_path: None,
+                },
+            ]
+            .into(),
+            status: ListStatus::Incomplete,
+            verified: false,
+            overflow: false,
+            minimum: Some(3),
+            card: None,
+            diff: None,
+        };
+        let mods = vec![
+            mods_page::entry_for_test(r"P:\!Mods\@MyDevMod", "MyDevMod", None),
+            mods_page::entry_for_test(
+                r"P:\!Mods\@LocalFolder",
+                "LocalFolder",
+                Some("Custom Meta Title"),
+            ),
+        ];
+        resolve_local_mods(&mut req, &mods);
+        assert_eq!(req.status, ListStatus::Complete);
+        assert!(req.ready());
+        assert_eq!(req.items[1].local_path.as_deref(), Some(r"P:\!Mods\@MyDevMod"));
+        assert_eq!(
+            req.items[2].local_path.as_deref(),
+            Some(r"P:\!Mods\@LocalFolder")
+        );
+        let selected = [
+            presets::AddonId::Steam(1559212036),
+            presets::AddonId::Local(r"p:\!mods\@mydevmod".into()),
+            presets::AddonId::Local(r"P:\!Mods\@LocalFolder".into()),
+        ];
+        assert!(join::matches_setup(
+            &req,
+            &selected,
+            &["-connect=127.0.0.1:2302".into()],
+            "127.0.0.1",
+            2302
+        ));
     }
 }

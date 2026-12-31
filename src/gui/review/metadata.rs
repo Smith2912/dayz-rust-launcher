@@ -301,6 +301,7 @@ mod tests {
             .map(|(id, name)| Required {
                 id,
                 name: name.to_owned(),
+                local_path: None,
             })
             .into(),
             minimum: Some(4),

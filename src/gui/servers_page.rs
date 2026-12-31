@@ -1575,6 +1575,7 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                     panel(ui,rect(x,top+42.,w,32.*count as f32),Color32::from_gray(35));
                     if req.items.is_empty(){text(ui,x+14.,top+58.,if ready{"No additional Workshop mods required"}else{"No usable mod records received"},14.,TEXT);}
                     let first=((ui.clip_rect().top()-top-42.)/32.).floor().max(0.) as usize;
+                    let mut picked_local: Option<(usize, std::path::PathBuf)> = None;
                     for (i,item) in req.items.iter().enumerate().skip(first){
                         let cy=top+58.+32.*i as f32;
                         if cy+16.<ui.clip_rect().top(){continue}
@@ -1603,7 +1604,8 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                                     .filter(|&b| b > 0)
                             });
                         let state = match item.id {
-                            None => "ID unavailable".to_owned(),
+                            None if item.local_path.is_some() => "Local mod".to_owned(),
+                            None => "Local / missing".to_owned(),
                             Some(_)
                                 if matches!(status, Some(ListStatus::SteamUnavailable { first, .. }) if i == first) =>
                             {
@@ -1637,6 +1639,8 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         });
                         let state_x = if mod_size.is_some() {
                             r.right() - 252.
+                        } else if item.id.is_none() && item.local_path.is_none() {
+                            r.right() - 230.
                         } else {
                             r.right() - 210.
                         };
@@ -1656,7 +1660,12 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         let state_font = if mod_size.is_some() { 12.5 } else { 14. };
                         let state_col = if state == "Installed" {
                             TEXT
-                        } else if state == "Update available" || state == "Downloading…" {
+                        } else if state == "Local mod" {
+                            Color32::from_rgb(0x00, 0xE0, 0x90)
+                        } else if state == "Update available"
+                            || state == "Downloading…"
+                            || state == "Local / missing"
+                        {
                             Color32::from_rgb(0xE0, 0xA8, 0x2E)
                         } else {
                             RED_HOVER
@@ -1664,6 +1673,30 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         text(ui, state_x, cy, state, state_font, state_col);
                         if let Some(id)=item.id{
                             if button(ui,rect(r.right()-90.,cy-13.,82.,26.),"Workshop",false){super::pages::steam_link(ui,app,&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));}
+                        } else if let Some(lp) = &item.local_path {
+                            if button(ui, rect(r.right() - 90., cy - 13., 82., 26.), "Folder", false) {
+                                let dir = app.paths.game_dir.join(lp);
+                                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                            }
+                        } else if button(ui, rect(r.right() - 102., cy - 13., 94., 26.), "Pick folder…", false) {
+                            if let Some(dir) = app.views.pick_folder("Select local mod folder") {
+                                picked_local = Some((i, dir));
+                            }
+                        }
+                    }
+                    if let Some((idx, dir)) = picked_local {
+                        if let Some(stored) = super::mods_page::register_local_mod(app, &dir) {
+                            if let Some(Ok(cur_req)) = app.review.result.as_mut() {
+                                let mut updated: Vec<review::Required> =
+                                    cur_req.items.iter().cloned().collect();
+                                if let Some(it) = updated.get_mut(idx) {
+                                    it.local_path = Some(stored);
+                                }
+                                cur_req.items = updated.into();
+                                review::resolve_local_mods(cur_req, &app.mod_list);
+                            }
+                        } else {
+                            app.fail("Selected folder is not a valid local mod (needs addons/, mod.cpp, meta.cpp, or config.cpp).");
                         }
                     }
                     if let Some(diff) = active_diff.filter(|d| !d.removed.is_empty()) {
@@ -1962,50 +1995,29 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                 app.review_action(&s, false);
             }
         }
-        // The alternate join route must never bypass review of inferred IDs.
-        let retry = !ready
-            || blocked
-            || (s.locked && app.review.password.is_empty())
-            || matches!(status, Some(ListStatus::Suggested { .. }));
+        let enabled_mod_count = app.mod_list.iter().filter(|m| m.enabled).count();
+        let current_mods_note = if s.locked && app.review.password.is_empty() {
+            "Enter the server password above first.".to_owned()
+        } else if blocked {
+            "Resolve the compatibility issue above first.".to_owned()
+        } else if enabled_mod_count == 0 {
+            "Join vanilla (no mods checked on your Mods page).".to_owned()
+        } else if enabled_mod_count == 1 {
+            "Join immediately using the 1 mod checked on your Mods page.".to_owned()
+        } else {
+            format!("Join immediately using the {enabled_mod_count} mods checked on your Mods page.")
+        };
         if choice(
             136.,
-            if retry {
-                "RETRY SERVER MOD LIST"
-            } else {
-                "KEEP CURRENT SELECTION AND JOIN"
-            },
-            if retry {
-                "Ask the server for its requirements again."
-            } else {
-                "Verify your selection and check that it includes every required mod."
-            },
+            "JOIN WITH CURRENT MODS",
+            &current_mods_note,
             false,
-        ) {
-            if loading {
-                return;
-            }
-            if retry {
-                app.review.target = None;
-                app.query_requirements(&s);
-                return;
-            }
-            let selected: std::collections::HashSet<_> = app
-                .mod_list
-                .iter()
-                .filter(|m| m.enabled)
-                .filter_map(|m| m.steam_id)
-                .collect();
-            if req.is_some_and(|r| {
-                r.items
-                    .iter()
-                    .filter_map(|m| m.id)
-                    .any(|id| !selected.contains(&id))
-            }) {
-                app.browser.mods = false;
-                app.fail("Current selection does not cover a complete server list. Use setup or import the full list.");
-            } else {
-                connect(app, s.clone());
-            }
+        ) && !loading
+            && !blocked
+            && (!s.locked || !app.review.password.is_empty())
+        {
+            connect(app, s.clone());
+            return;
         }
         if !loading
             && button(
@@ -2050,26 +2062,23 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
             app.review.confirm = false;
             return;
         }
-        if ready && source_message.is_some() {
-            if button(
-                ui,
-                rect(x + 169., bottom - 46., 152., 35.),
-                "Import mod list",
-                false,
-            ) {
-                app.import_server_list();
+        if !loading {
+            let mut next_x = x + 169.;
+            if button(ui, rect(next_x, bottom - 46., 96., 35.), "Retry", false) {
+                app.review.target = None;
+                app.query_requirements(&s);
                 return;
             }
-            if !retry
+            next_x += 108.;
+            if ready && source_message.is_some()
                 && button(
                     ui,
-                    rect(x + 333., bottom - 46., 130., 35.),
-                    "Retry server",
+                    rect(next_x, bottom - 46., 152., 35.),
+                    "Import mod list",
                     false,
                 )
             {
-                app.review.target = None;
-                app.query_requirements(&s);
+                app.import_server_list();
                 return;
             }
         }
@@ -2482,7 +2491,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     } else {
         match app.tab {
             list if list.public() && !app.servers.is_empty() => "Last named results from Steam",
-            ServerList::Lan => "Saved private addresses only",
+            ServerList::Lan => "Localhost & saved LAN servers",
             ServerList::Friends if app.servers.is_empty() => {
                 if app.steam.client.is_some() {
                     "No friends currently playing on a DayZ server."

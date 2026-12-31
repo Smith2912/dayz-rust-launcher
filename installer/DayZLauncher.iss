@@ -74,6 +74,7 @@ Root: HKCU; Subkey: "Software\Classes\dayz\shell\open\command"; ValueType: strin
 
 [Run]
 Filename: "{app}\dayz-launcher-rs.exe"; Description: "Launch DayZ Rust Launcher now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\dayz-launcher-rs.exe"; Flags: nowait postinstall; Check: ShouldSilentRelaunch
 
 [Code]
 function FindSteamPath(): string;
@@ -220,6 +221,11 @@ begin
 
   StatusText := StatusText + #13#10 + #13#10 + 'Click Next to continue.';
   WizardForm.WelcomeLabel2.Caption := StatusText;
+end;
+
+function ShouldSilentRelaunch(): Boolean;
+begin
+  Result := WizardSilent and (Pos('/relaunch', Lowercase(GetCmdTail)) > 0);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

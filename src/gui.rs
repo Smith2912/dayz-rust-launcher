@@ -131,7 +131,8 @@ enum GuiEvent {
     Be(BeEvent),
     Log(String),
     Ipc(crate::instance::IpcCommand),
-    UpdateChecked(crate::updates::UpdateCheck),
+    Update(crate::updates::UpdateEvent),
+    LanProbed(u64, Vec<ServerRow>),
     ArtReady(Vec<(&'static str, egui::ColorImage)>),
     FontsReady(Option<Vec<u8>>, Option<Vec<u8>>),
     BootstrapReady(Box<BootstrapData>),
@@ -204,6 +205,14 @@ pub struct LauncherApp {
     _instance: Option<crate::instance::InstanceGuard>,
     pub(super) update_checking: bool,
     pub(super) update_status: Option<crate::updates::UpdateCheck>,
+    pub(super) update_download: Option<(String, u64, u64)>,
+    pub(super) update_verifying: Option<String>,
+    pub(super) update_staged: Option<crate::updates::StagedUpdate>,
+    pub(super) update_error: Option<(String, String)>,
+    pub(super) update_auto_apply_at: Option<std::time::Instant>,
+    pub(super) update_install_on_close: bool,
+    update_auto_checked: bool,
+    update_launched: bool,
     pub(super) support_notice: Option<String>,
     pub(super) icons: Icons,
     cmd_args: Vec<String>,
@@ -531,6 +540,14 @@ impl LauncherApp {
             _instance: instance_guard,
             update_checking: false,
             update_status: None,
+            update_download: None,
+            update_verifying: None,
+            update_staged: None,
+            update_error: None,
+            update_auto_apply_at: None,
+            update_install_on_close: false,
+            update_auto_checked: false,
+            update_launched: false,
             support_notice: None,
             icons: Icons::default(),
             cmd_args: cmd_args.clone(),
@@ -1056,6 +1073,227 @@ impl LauncherApp {
             }
         }
     }
+    pub(super) fn is_busy_for_auto_update(&self) -> bool {
+        self.running
+            || self.preparing.is_some()
+            || self.downloads.active_count > 0
+            || self.steam.activities() > 0
+            || self.browser.mods
+            || self.watcher.target.is_some()
+            || matches!(
+                self.local_server_state,
+                LocalServerState::Starting { .. } | LocalServerState::Ready { .. }
+            )
+            || self.mod_graph_open
+            || self.config_modal_open
+            || self.cleaner_open
+            || self.local_server_open
+            || self.diagnosis.is_some()
+    }
+
+    pub(super) fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking || self.update_download.is_some() || self.update_verifying.is_some() {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_error = None;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        let cur = env!("CARGO_PKG_VERSION").to_owned();
+        let auto_download = !manual || self.views.auto_update;
+        let _ = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                crate::winproc::set_below_normal_priority();
+                if !manual {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                let result = crate::updates::check_latest(&cur);
+                let maybe_dl = match &result {
+                    crate::updates::UpdateCheck::Available {
+                        latest,
+                        url,
+                        assets,
+                        ..
+                    } if auto_download => Some((latest.clone(), url.clone(), assets.clone())),
+                    _ => None,
+                };
+                let _ = tx.send(GuiEvent::Update(crate::updates::UpdateEvent::Checked {
+                    result,
+                    manual,
+                }));
+                ctx.request_repaint();
+                if let Some((latest, url, assets)) = maybe_dl {
+                    Self::run_update_stage(tx, ctx, latest, url, assets, manual);
+                }
+            });
+    }
+
+    pub(super) fn start_update_download(
+        &mut self,
+        latest: String,
+        url: String,
+        assets: crate::updates::ReleaseAssets,
+        manual: bool,
+    ) {
+        if self.update_download.is_some() || self.update_verifying.is_some() {
+            return;
+        }
+        self.update_error = None;
+        let tx = self.tx.clone();
+        let ctx = self.ui_context.clone();
+        let _ = std::thread::Builder::new()
+            .name("update-download".into())
+            .spawn(move || {
+                crate::winproc::set_below_normal_priority();
+                Self::run_update_stage(tx, ctx, latest, url, assets, manual);
+            });
+    }
+
+    fn run_update_stage(
+        tx: mpsc::Sender<GuiEvent>,
+        ctx: egui::Context,
+        version: String,
+        release_url: String,
+        assets: crate::updates::ReleaseAssets,
+        manual: bool,
+    ) {
+        let Some(updates_root) = crate::updates::updates_root_dir() else {
+            let _ = tx.send(GuiEvent::Update(crate::updates::UpdateEvent::Failed {
+                version,
+                error: "LOCALAPPDATA is unavailable".into(),
+                release_url,
+                manual,
+            }));
+            ctx.request_repaint();
+            return;
+        };
+        let Ok(current_exe) = std::env::current_exe() else {
+            let _ = tx.send(GuiEvent::Update(crate::updates::UpdateEvent::Failed {
+                version,
+                error: "Could not locate current executable".into(),
+                release_url,
+                manual,
+            }));
+            ctx.request_repaint();
+            return;
+        };
+        let ver_prog = version.clone();
+        let tx_prog = tx.clone();
+        let ctx_prog = ctx.clone();
+        let staged_res = crate::updates::stage_release_update(
+            &version,
+            &release_url,
+            &assets,
+            &current_exe,
+            &updates_root,
+            |downloaded, total| {
+                let _ = tx_prog.send(GuiEvent::Update(
+                    crate::updates::UpdateEvent::Downloading {
+                        version: ver_prog.clone(),
+                        downloaded,
+                        total,
+                    },
+                ));
+                ctx_prog.request_repaint();
+            },
+        );
+        let _ = tx.send(GuiEvent::Update(crate::updates::UpdateEvent::Verifying {
+            version: version.clone(),
+        }));
+        ctx.request_repaint();
+        match staged_res {
+            Ok(staged) => {
+                let recent_failed_attempt =
+                    crate::updates::had_recent_failed_attempt(&updates_root, &staged.version);
+                let _ = tx.send(GuiEvent::Update(crate::updates::UpdateEvent::Ready {
+                    staged,
+                    manual,
+                    recent_failed_attempt,
+                }));
+            }
+            Err(error) => {
+                let _ = tx.send(GuiEvent::Update(crate::updates::UpdateEvent::Failed {
+                    version,
+                    error,
+                    release_url,
+                    manual,
+                }));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn apply_staged_update_now(&mut self, ctx: &egui::Context, relaunch: bool) {
+        if self.update_launched {
+            return;
+        }
+        let Some(staged) = self.update_staged.clone() else {
+            return;
+        };
+        let (Some(updates_root), Ok(current_exe)) =
+            (crate::updates::updates_root_dir(), std::env::current_exe())
+        else {
+            self.update_error = Some((
+                "Could not determine updater paths".into(),
+                staged.release_url,
+            ));
+            return;
+        };
+        self.warmup.cancel();
+        self.stop_local_server(true);
+        self.steam.save_partial_lists();
+        self.intel
+            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
+        if !self.safe_mode && !self.offline() {
+            if let Some(bytes) = self.intel.snapshot_pop_bytes() {
+                let _ = intel::save_pop_bytes(&bytes);
+            }
+        }
+        self.save_session();
+        // Release single-instance guard BEFORE spawning so the relaunched process acquires it cleanly.
+        self._instance = None;
+        match crate::updates::apply_staged_update(&staged, relaunch, &updates_root, &current_exe) {
+            Ok(()) => {
+                self.update_launched = true;
+                self.update_auto_apply_at = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.push_log(format!("Update install failed: {e}"));
+                self.update_error = Some((e, staged.release_url));
+            }
+        }
+    }
+
+    fn shutdown_and_maybe_apply_update(&mut self) {
+        self.warmup.cancel();
+        self.stop_local_server(true);
+        self.park_servers();
+        self.steam.save_partial_lists();
+        self.intel
+            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
+        if !self.safe_mode && !self.offline() {
+            if let Some(bytes) = self.intel.snapshot_pop_bytes() {
+                let _ = intel::save_pop_bytes(&bytes);
+            }
+        }
+        self.save_session();
+        if !self.update_launched && self.update_install_on_close {
+            if let (Some(staged), Some(updates_root), Ok(current_exe)) = (
+                self.update_staged.take(),
+                crate::updates::updates_root_dir(),
+                std::env::current_exe(),
+            ) {
+                self._instance = None;
+                self.update_launched = true;
+                let _ =
+                    crate::updates::apply_staged_update(&staged, false, &updates_root, &current_exe);
+            }
+        }
+    }
 }
 
 impl eframe::App for LauncherApp {
@@ -1070,35 +1308,14 @@ impl eframe::App for LauncherApp {
             run.pointer(input);
         }
     }
+
     #[cfg(feature = "glow-backend")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.warmup.cancel();
-        self.stop_local_server(true);
-        self.park_servers();
-        self.steam.save_partial_lists();
-        self.intel
-            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
-        if !self.safe_mode && !self.offline() {
-            if let Some(bytes) = self.intel.snapshot_pop_bytes() {
-                let _ = intel::save_pop_bytes(&bytes);
-            }
-        }
-        self.save_session();
+        self.shutdown_and_maybe_apply_update();
     }
     #[cfg(not(feature = "glow-backend"))]
     fn on_exit(&mut self) {
-        self.warmup.cancel();
-        self.stop_local_server(true);
-        self.park_servers();
-        self.steam.save_partial_lists();
-        self.intel
-            .flush_notes_if_due(true, !self.safe_mode && !self.offline());
-        if !self.safe_mode && !self.offline() {
-            if let Some(bytes) = self.intel.snapshot_pop_bytes() {
-                let _ = intel::save_pop_bytes(&bytes);
-            }
-        }
-        self.save_session();
+        self.shutdown_and_maybe_apply_update();
     }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
@@ -1201,6 +1418,16 @@ impl eframe::App for LauncherApp {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             self.poll_preflight(ctx);
+        }
+        if let Some(deadline) = self.update_auto_apply_at {
+            if self.is_busy_for_auto_update() {
+                self.update_auto_apply_at = None;
+                self.update_install_on_close = true;
+            } else if std::time::Instant::now() >= deadline {
+                self.apply_staged_update_now(ctx, true);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         }
         if !self.prerefresh_done
             && !self.steam_deferred
@@ -1455,6 +1682,65 @@ impl eframe::App for LauncherApp {
                             } else {
                                 Color32::from_rgb(0xE0, 0xA8, 0x2E)
                             },
+                        );
+                    } else if let Some(staged) = self.update_staged.clone() {
+                        let cy = footer.center().y - 1.;
+                        if let Some(deadline) = self.update_auto_apply_at {
+                            let secs = deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .as_secs()
+                                .saturating_add(1);
+                            let msg = format!("Update v{} ready · installing in {secs}s", staged.version);
+                            if widgets::button(ui, rect(w - 94., cy - 12., 74., 24.), "On Close", false) {
+                                self.update_auto_apply_at = None;
+                                self.update_install_on_close = true;
+                            }
+                            if widgets::button(ui, rect(w - 190., cy - 12., 90., 24.), "Install Now", true) {
+                                self.apply_staged_update_now(ctx, true);
+                            }
+                            ui.painter().display_text(
+                                pos2(w - 200., cy),
+                                Align2::RIGHT_CENTER,
+                                msg,
+                                FontId::proportional(13.),
+                                Color32::from_rgb(0x00, 0xE0, 0x90),
+                            );
+                        } else {
+                            let msg = format!("Update v{} ready (installs on close)", staged.version);
+                            if widgets::button(ui, rect(w - 110., cy - 12., 90., 24.), "Install Now", true) {
+                                self.apply_staged_update_now(ctx, true);
+                            }
+                            ui.painter().display_text(
+                                pos2(w - 120., cy),
+                                Align2::RIGHT_CENTER,
+                                msg,
+                                FontId::proportional(13.),
+                                Color32::from_rgb(0x00, 0xE0, 0x90),
+                            );
+                        }
+                    } else if let Some(ver) = &self.update_verifying {
+                        let cy = footer.center().y - 1.;
+                        ui.painter().display_text(
+                            pos2(w - 20., cy),
+                            Align2::RIGHT_CENTER,
+                            format!("Verifying update v{ver}…"),
+                            FontId::proportional(12.5),
+                            Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                        );
+                    } else if let Some((ver, dl, total)) = &self.update_download {
+                        let cy = footer.center().y - 1.;
+                        let msg = if *total > 0 {
+                            let pct = ((*dl as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as u64;
+                            format!("Downloading update v{ver} ({pct}%)…")
+                        } else {
+                            format!("Downloading update v{ver}…")
+                        };
+                        ui.painter().display_text(
+                            pos2(w - 20., cy),
+                            Align2::RIGHT_CENTER,
+                            msg,
+                            FontId::proportional(12.5),
+                            MUTED,
                         );
                     }
                 }
@@ -1976,7 +2262,11 @@ impl LauncherApp {
             }
             req.items
                 .iter()
-                .filter_map(|m| m.id.map(presets::AddonId::Steam))
+                .filter_map(|m| match (m.id, m.local_path.as_deref()) {
+                    (Some(id), _) => Some(presets::AddonId::Steam(id)),
+                    (None, Some(lp)) => Some(presets::AddonId::Local(lp.to_owned())),
+                    _ => None,
+                })
                 .collect()
         } else if with_mods {
             self.mod_list
@@ -2106,7 +2396,7 @@ impl LauncherApp {
                 }
                 mods_page::apply_downloads(&mut self.mod_list, &ready.folders);
                 if self.views.fast_join && !self.safe_mode && !self.offline() {
-                    let ordered_folders: Vec<std::path::PathBuf> = ready
+                    let mut ordered_folders: Vec<std::path::PathBuf> = ready
                         .workshop_order
                         .as_ref()
                         .map(|order| {
@@ -2119,6 +2409,16 @@ impl LauncherApp {
                         .unwrap_or_else(|| {
                             ready.folders.values().map(std::path::PathBuf::from).collect()
                         });
+                    for arg in &ready.args {
+                        if let Some(list) = arg.strip_prefix("-mod=") {
+                            for p in list.split(';').filter(|p| !p.is_empty()) {
+                                let pb = self.paths.game_dir.join(p);
+                                if !ordered_folders.iter().any(|existing| existing == &pb) {
+                                    ordered_folders.push(pb);
+                                }
+                            }
+                        }
+                    }
                     self.warmup
                         .prewarm_async(self.paths.game_dir.clone(), ordered_folders);
                 }
@@ -2178,7 +2478,7 @@ impl LauncherApp {
                     self.push_log("BE: launching game".to_string())
                 }
                 GuiEvent::Be(BeEvent::Eof) => self.push_log("BE: status stream closed".to_string()),
-                GuiEvent::Requirements(g, row, result) => {
+                GuiEvent::Requirements(g, row, mut result) => {
                     self.browser
                         .card_cache
                         .remove(&(row.ip.clone(), row.port));
@@ -2188,6 +2488,9 @@ impl LauncherApp {
                         && self.page == Page::Servers
                     {
                         self.review.row = Some(*row);
+                        if let Ok(req) = result.as_mut() {
+                            review::resolve_local_mods(req, &self.mod_list);
+                        }
                         if let Err(e) = &result {
                             self.push_log(format!("Server requirements: {e}"))
                         }
@@ -2382,6 +2685,23 @@ impl LauncherApp {
                         .ok();
                     self.push_log(format!("bootstrap ready: {} mods", self.mod_list.len()));
                     self.trigger_mod_graph_scan();
+                    if !self.offline() {
+                        let _ = std::thread::Builder::new()
+                            .name("update-cleanup".into())
+                            .spawn(|| {
+                                crate::winproc::set_below_normal_priority();
+                                crate::updates::cleanup_old_updates(env!("CARGO_PKG_VERSION"));
+                            });
+                    }
+                    if !self.update_auto_checked
+                        && self.views.auto_update
+                        && !self.safe_mode
+                        && !self.offline()
+                        && !crate::updates::is_current_exe_dev_build()
+                    {
+                        self.update_auto_checked = true;
+                        self.start_update_check(false);
+                    }
                 }
                 GuiEvent::SignaturesReady(results) => {
                     mods_page::apply_signatures(&mut self.mod_list, results);
@@ -2521,9 +2841,87 @@ impl LauncherApp {
                         self.pending_uri = Some(uri);
                     }
                 }
-                GuiEvent::UpdateChecked(status) => {
-                    self.update_checking = false;
-                    self.update_status = Some(status);
+                GuiEvent::Update(ev) => match ev {
+                    crate::updates::UpdateEvent::Checked { result, .. } => {
+                        self.update_checking = false;
+                        self.update_status = Some(result);
+                    }
+                    crate::updates::UpdateEvent::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        self.update_verifying = None;
+                        self.update_download = Some((version, downloaded, total));
+                    }
+                    crate::updates::UpdateEvent::Verifying { version } => {
+                        self.update_download = None;
+                        self.update_verifying = Some(version);
+                    }
+                    crate::updates::UpdateEvent::Ready {
+                        staged,
+                        manual,
+                        recent_failed_attempt,
+                    } => {
+                        self.update_download = None;
+                        self.update_verifying = None;
+                        self.update_error = None;
+                        let ver = staged.version.clone();
+                        let url = staged.release_url.clone();
+                        self.push_log(format!("Update v{ver} downloaded and SHA-256 verified."));
+                        self.update_staged = Some(staged);
+                        if manual {
+                            if !self.running && self.preparing.is_none() {
+                                self.apply_staged_update_now(ctx, true);
+                            } else {
+                                self.update_install_on_close = true;
+                            }
+                        } else {
+                            self.update_install_on_close = true;
+                            if recent_failed_attempt {
+                                self.update_error = Some((
+                                    format!("Previous auto-update to v{ver} did not finish — click Update & Restart"),
+                                    url,
+                                ));
+                            } else if !self.is_busy_for_auto_update() {
+                                self.update_auto_apply_at =
+                                    Some(std::time::Instant::now() + Duration::from_secs(8));
+                            }
+                        }
+                    }
+                    crate::updates::UpdateEvent::Failed {
+                        version,
+                        error,
+                        release_url,
+                        manual,
+                    } => {
+                        self.update_download = None;
+                        self.update_verifying = None;
+                        self.push_log(format!("Update v{version} failed: {error}"));
+                        if manual {
+                            self.update_error = Some((format!("v{version}: {error}"), release_url));
+                        }
+                    }
+                },
+                GuiEvent::LanProbed(gen, rows) => {
+                    if self.tab == servers_page::ServerList::Lan && gen == self.steam.generation {
+                        let mut changed = false;
+                        for mut r in rows {
+                            if !self
+                                .servers
+                                .iter()
+                                .any(|existing| existing.ip == r.ip && existing.port == r.port)
+                            {
+                                r.fav = self.browser.is_fav(&r);
+                                r.ensure_index();
+                                self.servers.push(r);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.browser.bump_rev();
+                        }
+                    }
                 }
                 GuiEvent::ServerDetail(ip, port, name, map, players, max, ping) => {
                     if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {

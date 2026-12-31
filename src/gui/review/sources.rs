@@ -282,6 +282,7 @@ fn listed(ids: &[u64], live: &[Required]) -> std::sync::Arc<[Required]> {
                 .get(&id)
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("Workshop {id}")),
+            local_path: None,
         })
         .collect()
 }

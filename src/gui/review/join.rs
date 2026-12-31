@@ -26,14 +26,14 @@ pub(in crate::gui) fn matches_setup(
     req.ready()
         && destinations.next() == Some(&target)
         && destinations.next().is_none()
-        && req
-            .items
-            .iter()
-            .map(|m| m.id)
-            .eq(selected.iter().map(|m| match m {
-                presets::AddonId::Steam(id) => Some(*id),
-                _ => None,
-            }))
+        && req.items.len() == selected.len()
+        && req.items.iter().zip(selected.iter()).all(|(req_item, sel)| {
+            match (req_item.id, req_item.local_path.as_deref(), sel) {
+                (Some(id), _, presets::AddonId::Steam(sid)) => id == *sid,
+                (None, Some(lp), presets::AddonId::Local(sp)) => lp.eq_ignore_ascii_case(sp),
+                _ => false,
+            }
+        })
 }
 
 fn build(v: &str) -> Option<String> {
@@ -134,15 +134,26 @@ pub(in crate::gui) fn resolve(
             }
         }
     }
+    let had_explicit_query = !row.query.is_empty();
     let addr = endpoint(row)?;
-    let live = match a2s_engine::query_direct(addr, Duration::from_secs(3)) {
-        Ok((parsed, rules)) => {
+    let mut candidates = vec![addr];
+    if !had_explicit_query && row.ip.parse::<std::net::Ipv4Addr>().is_ok() {
+        let ip = addr.ip();
+        for qp in [27016u16, 27017u16] {
+            let cand = SocketAddrV4::new(*ip, qp);
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+    }
+    let live = match a2s_engine::query_direct_any(&candidates, row.port, Duration::from_secs(3)) {
+        Ok((win_addr, parsed, rules)) => {
             if parsed.port == 0 || parsed.port != row.port {
                 return Err(
                     "Server could not confirm this game port. Check the server address.".into(),
                 );
             }
-            row.query = addr.to_string();
+            row.query = win_addr.to_string();
             row.name = parsed.name;
             row.map = parsed.map;
             row.version = build(&parsed.version).unwrap_or_default();
@@ -236,6 +247,7 @@ mod tests {
             items: vec![Required {
                 name: "CF".into(),
                 id: Some(42),
+                local_path: None,
             }]
             .into(),
             status: ListStatus::Complete,

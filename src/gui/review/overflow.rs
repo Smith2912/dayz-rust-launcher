@@ -85,6 +85,7 @@ pub(super) fn complete_records(rules: &[Rule]) -> Option<super::Requirements> {
         items.push(Required {
             id: Some(id),
             name: String::from_utf8_lossy(name).into_owned(),
+            local_path: None,
         });
     }
     if items.is_empty() {

@@ -495,6 +495,59 @@ pub fn verify(
                                     }
                                 }
                                 PrepJob::Local { folder } => {
+                                    if !force {
+                                        let fast_check = (|| -> Result<()> {
+                                            ensure!(folder.is_dir(), "Missing local mod folder");
+                                            let addons = folder.join("addons");
+                                            if addons.is_dir() {
+                                                let mut pbo_count = 0usize;
+                                                let mut any_entry = false;
+                                                for entry in fs::read_dir(&addons)
+                                                    .context("Cannot read addons folder")?
+                                                {
+                                                    any_entry = true;
+                                                    let path = entry?.path();
+                                                    if path.extension().is_some_and(|e| {
+                                                        e.eq_ignore_ascii_case("pbo")
+                                                    }) {
+                                                        let meta = fs::metadata(&path)?;
+                                                        ensure!(
+                                                            meta.len() >= 21,
+                                                            "Truncated local PBO {}",
+                                                            path.display()
+                                                        );
+                                                        pbo_count += 1;
+                                                    }
+                                                }
+                                                if pbo_count > 0 || any_entry {
+                                                    return Ok(());
+                                                }
+                                            }
+                                            let unpacked_ok = folder.join("mod.cpp").is_file()
+                                                || folder.join("meta.cpp").is_file()
+                                                || folder.join("config.cpp").is_file()
+                                                || folder.join("scripts").is_dir();
+                                            ensure!(
+                                                unpacked_ok,
+                                                "No addon PBOs or mod files found"
+                                            );
+                                            Ok(())
+                                        })();
+                                        match fast_check {
+                                            Ok(()) => {
+                                                done.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            Err(e) => {
+                                                record_local_failure(
+                                                    &local_err, cancel, cv, &folder, e,
+                                                );
+                                            }
+                                        }
+                                        let mut q = lock.lock().unwrap();
+                                        q.active_preps -= 1;
+                                        cv.notify_all();
+                                        continue;
+                                    }
                                     let scan = (|| -> Result<Vec<PathBuf>> {
                                         let mut pbos = Vec::new();
                                         for entry in fs::read_dir(folder.join("addons"))
@@ -816,6 +869,43 @@ mod tests {
         })
         .unwrap();
         assert_eq!(done.load(Ordering::Relaxed), 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_unpacked_and_custom_pbo_mods_pass_fast_preflight() {
+        let root = std::env::temp_dir().join(format!("dayz-fast-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let custom_mod = root.join("@CustomPbo");
+        let unpacked_mod = root.join("@UnpackedDev");
+        let missing_mod = root.join("@DoesNotExist");
+        fs::create_dir_all(custom_mod.join("addons")).unwrap();
+        // Obfuscated/custom PBO without trailing SHA-1 footer.
+        fs::write(custom_mod.join("addons/custom.pbo"), vec![0x42u8; 64]).unwrap();
+        fs::create_dir_all(&unpacked_mod).unwrap();
+        fs::write(unpacked_mod.join("mod.cpp"), b"name = \"Dev\";").unwrap();
+
+        let done = AtomicUsize::new(0);
+        verify(2, &AtomicBool::new(false), &done, false, |push| {
+            push(Item {
+                folder: custom_mod,
+                workshop: None,
+            })?;
+            push(Item {
+                folder: unpacked_mod,
+                workshop: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(done.load(Ordering::Relaxed), 2);
+
+        let err = verify(1, &AtomicBool::new(false), &AtomicUsize::new(0), false, |push| {
+            push(Item {
+                folder: missing_mod,
+                workshop: None,
+            })
+        });
+        assert!(err.is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

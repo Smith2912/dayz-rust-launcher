@@ -462,6 +462,14 @@ pub(super) fn query_direct(
     addr: SocketAddrV4,
     timeout: Duration,
 ) -> Result<(ServerRow, Vec<ssq::rules::Rule>), DirectQueryError> {
+    query_direct_cancel(addr, timeout, None)
+}
+
+pub(super) fn query_direct_cancel(
+    addr: SocketAddrV4,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ServerRow, Vec<ssq::rules::Rule>), DirectQueryError> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| DirectQueryError::Fatal(e.to_string()))?;
     let _ = sock.set_recv_buffer_size(256 * 1024);
@@ -514,6 +522,9 @@ pub(super) fn query_direct(
     let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
 
     while started.elapsed() < timeout {
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            return Err(DirectQueryError::Fatal("Cancelled".into()));
+        }
         let mut got_any = false;
         loop {
             match sock.recv_from(&mut buf) {
@@ -551,7 +562,8 @@ pub(super) fn query_direct(
                             rules_challs += 1;
                         }
                     } else if info_row.is_none() && packet.starts_with(b"\xff\xff\xff\xffI") {
-                        let ping = info_ping.unwrap_or_else(|| info_sent_at.elapsed().as_millis() as u32);
+                        let ping =
+                            info_ping.unwrap_or_else(|| info_sent_at.elapsed().as_millis() as u32);
                         match parse_a2s_info_parts(packet, target_ip, target_port, ping) {
                             Ok(row) => info_row = Some(row),
                             Err(msg) => return Err(DirectQueryError::Fatal(msg.into())),
@@ -625,6 +637,83 @@ pub(super) fn query_direct(
     Err(DirectQueryError::Fatal(
         "Server did not respond. Check the game and query ports.".into(),
     ))
+}
+
+/// Probes multiple candidate query ports concurrently and returns the first valid
+/// DayZ response whose game port matches `expected_game_port` (or any non-zero if 0).
+pub(super) fn query_direct_any(
+    targets: &[SocketAddrV4],
+    expected_game_port: u32,
+    timeout: Duration,
+) -> Result<(SocketAddrV4, ServerRow, Vec<ssq::rules::Rule>), DirectQueryError> {
+    if targets.is_empty() {
+        return Err(DirectQueryError::Fatal("No query ports to check.".into()));
+    }
+    if targets.len() == 1 {
+        let addr = targets[0];
+        let (row, rules) = query_direct(addr, timeout)?;
+        return Ok((addr, row, rules));
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    for &addr in targets {
+        let cancel = cancel.clone();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let res = query_direct_cancel(addr, timeout, Some(&cancel));
+            let _ = tx.send((addr, res));
+        });
+    }
+    drop(tx);
+    let mut last_err = DirectQueryError::Fatal(
+        "Server did not respond. Check the game and query ports.".into(),
+    );
+    for (addr, res) in rx {
+        match res {
+            Ok((row, rules)) => {
+                if row.port != 0 && (expected_game_port == 0 || row.port == expected_game_port) {
+                    cancel.store(true, Relaxed);
+                    return Ok((addr, row, rules));
+                }
+            }
+            Err(DirectQueryError::UnsupportedProtocol) => {
+                cancel.store(true, Relaxed);
+                return Err(DirectQueryError::UnsupportedProtocol);
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Discovers DayZ dedicated servers running locally on common loopback query ports.
+pub(super) fn probe_loopback_servers(timeout: Duration) -> Vec<ServerRow> {
+    const PORTS: [u16; 6] = [27016, 2303, 2304, 2305, 27017, 27018];
+    let (tx, rx) = mpsc::channel();
+    for qp in PORTS {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, qp);
+            if let Ok((mut row, _)) = query_direct(addr, timeout) {
+                if row.port != 0 {
+                    row.ip = "127.0.0.1".into();
+                    row.query = format!("127.0.0.1:{qp}");
+                    row.rebuild_index();
+                    let _ = tx.send(row);
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut out = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
+    for row in rx {
+        if seen.insert((row.ip.clone(), row.port)) {
+            out.push(row);
+        }
+    }
+    out.sort_by_key(|r| r.port);
+    out
 }
 
 fn push_split_packet(split: &mut Option<SplitReassembly>, packet: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -1421,5 +1510,50 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].name, "foo");
         assert_eq!(rules[0].value, "bar");
+    }
+
+    #[test]
+    fn query_direct_any_finds_responding_alternate_query_port() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let active = UdpSocket::bind("127.0.0.1:0").unwrap();
+        active.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let silent_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, silent.local_addr().unwrap().port());
+        let active_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, active.local_addr().unwrap().port());
+        let srv = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let mut sent_info = false;
+            let mut sent_rules = false;
+            while !sent_info || !sent_rules {
+                let (n, peer) = active.recv_from(&mut buf).unwrap();
+                let pkt = &buf[..n];
+                if pkt == INFO_REQUEST {
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(b"\xff\xff\xff\xffI\x11Alt Port\0chernarusplus\0dayz\0DayZ\0");
+                    resp.extend_from_slice(&0u16.to_le_bytes());
+                    resp.extend_from_slice(&[1, 10, 0, b'd', b'l', 0, 1]);
+                    resp.extend_from_slice(b"1.30.164484\0");
+                    resp.push(0x80 | 0x20 | 0x01);
+                    resp.extend_from_slice(&2302u16.to_le_bytes());
+                    resp.extend_from_slice(b"external,10:00\0");
+                    resp.extend_from_slice(&221100u64.to_le_bytes());
+                    active.send_to(&resp, peer).unwrap();
+                    sent_info = true;
+                } else if pkt == RULES_REQUEST {
+                    active.send_to(b"\xff\xff\xff\xffE\x00\x00", peer).unwrap();
+                    sent_rules = true;
+                }
+            }
+        });
+        let t = Instant::now();
+        let (win, row, _rules) =
+            match query_direct_any(&[silent_addr, active_addr], 2302, Duration::from_secs(2)) {
+                Ok(v) => v,
+                Err(DirectQueryError::Fatal(e)) => panic!("unexpected fatal error: {e}"),
+                Err(DirectQueryError::UnsupportedProtocol) => panic!("unexpected unsupported"),
+            };
+        srv.join().unwrap();
+        assert_eq!(win, active_addr);
+        assert_eq!(row.name.as_deref(), Some("Alt Port"));
+        assert!(t.elapsed() < Duration::from_millis(900));
     }
 }

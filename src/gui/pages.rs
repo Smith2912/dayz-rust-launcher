@@ -95,6 +95,8 @@ struct Preferences {
     auto_subscribe: bool,
     #[serde(default = "default_true")]
     fast_join: bool,
+    #[serde(default = "default_true")]
+    auto_update: bool,
     #[serde(default)]
     perf_hud: bool,
     #[serde(default)]
@@ -129,6 +131,7 @@ fn preferences_path() -> Option<std::path::PathBuf> {
 pub struct Views {
     pub auto_subscribe: bool,
     pub fast_join: bool,
+    pub auto_update: bool,
     pub perf_hud: bool,
     pub refresh_speed: NetworkSpeed,
     pub compact_servers: bool,
@@ -174,6 +177,7 @@ impl Views {
             default_page: 2,
             steam_links: true,
             fast_join: true,
+            auto_update: true,
             ..Self::default()
         };
         view.owned = serde_json::from_value(json("Misc.json")["SubscribedAppIds"].take())
@@ -193,6 +197,7 @@ impl Views {
             view.params.favorites = p.favorites;
             view.auto_subscribe = p.auto_subscribe;
             view.fast_join = p.fast_join;
+            view.auto_update = p.auto_update;
             view.perf_hud = p.perf_hud;
             view.refresh_speed = p.refresh_speed;
             view.compact_servers = p.compact_servers;
@@ -213,6 +218,7 @@ impl Views {
             favorites: self.params.favorites.clone(),
             auto_subscribe: self.auto_subscribe,
             fast_join: self.fast_join,
+            auto_update: self.auto_update,
             perf_hud: self.perf_hud,
             refresh_speed: self.refresh_speed,
             compact_servers: self.compact_servers,
@@ -1578,9 +1584,12 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
         #[cfg(debug_assertions)]
         let area = super::screenshots::scroll(area, app.captures.as_ref());
         let mut open_cfg = false;
+        let mut do_upd_check = false;
+        let mut do_upd_download: Option<(String, String, crate::updates::ReleaseAssets)> = None;
+        let mut do_upd_apply = false;
         area.show(ui, |ui| {
                 let (canvas, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1080.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1210.), Sense::hover());
                 let oy = canvas.top() - 120.;
                 text(ui, 256., 144. + oy, "Configuration", 16., accent_hover());
                 for (y, s) in [
@@ -1719,72 +1728,151 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     MUTED,
                 );
                 text(ui, 256., 864. + oy, "Updates & Support", 16., accent_hover());
+                check(
+                    ui,
+                    258.,
+                    892. + oy,
+                    "Automatically download and install launcher updates",
+                    &mut v.auto_update,
+                    "auto-update",
+                );
                 let check_label = if app.update_checking {
                     "Checking…"
                 } else {
                     "Check for updates"
                 };
-                if button(ui, rect(258., 884. + oy, 168., 28.), check_label, false)
+                if button(ui, rect(258., 914. + oy, 168., 28.), check_label, false)
                     && !app.update_checking
+                    && app.update_download.is_none()
+                    && app.update_verifying.is_none()
                 {
-                    app.update_checking = true;
-                    app.update_status = None;
-                    let tx_u = app.tx.clone();
-                    let ctx_u = app.ui_context.clone();
-                    let cur = env!("CARGO_PKG_VERSION").to_owned();
-                    let _ = std::thread::Builder::new()
-                        .name("update-check".into())
-                        .spawn(move || {
-                            let res = crate::updates::check_latest(&cur);
-                            let _ = tx_u.send(GuiEvent::UpdateChecked(res));
-                            ctx_u.request_repaint();
-                        });
+                    do_upd_check = true;
                 }
-                if app.update_checking {
-                    text(ui, 440., 898. + oy, "Checking GitHub releases…", 13.5, MUTED);
+                let cy_upd = 928. + oy;
+                if let Some(staged) = app.update_staged.clone() {
+                    let msg = if let Some(deadline) = app.update_auto_apply_at {
+                        let secs = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_secs()
+                            .saturating_add(1);
+                        format!("Installing v{} in {secs}s…", staged.version)
+                    } else if app.update_install_on_close {
+                        format!("Update v{} ready (installs on close)", staged.version)
+                    } else {
+                        format!("Update v{} ready", staged.version)
+                    };
+                    text(
+                        ui,
+                        440.,
+                        cy_upd,
+                        msg,
+                        13.5,
+                        Color32::from_rgb(0x00, 0xE0, 0x90),
+                    );
+                    if button(ui, rect(690., 914. + oy, 138., 28.), "Update & Restart", true) {
+                        do_upd_apply = true;
+                    }
+                    if app.update_auto_apply_at.is_some()
+                        && button(ui, rect(838., 914. + oy, 86., 28.), "On Close", false)
+                    {
+                        app.update_auto_apply_at = None;
+                        app.update_install_on_close = true;
+                    }
+                } else if let Some(ver) = app.update_verifying.clone() {
+                    text(
+                        ui,
+                        440.,
+                        cy_upd,
+                        format!("Verifying v{ver} SHA-256…"),
+                        13.5,
+                        Color32::from_rgb(0xE0, 0xA8, 0x2E),
+                    );
+                } else if let Some((ver, dl, total)) = app.update_download.clone() {
+                    let pct = if total > 0 {
+                        ((dl as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as u64
+                    } else {
+                        0
+                    };
+                    let msg = if total > 0 {
+                        format!("Downloading v{ver} ({pct}%)…")
+                    } else {
+                        format!("Downloading v{ver}…")
+                    };
+                    text(ui, 440., cy_upd, msg, 13.5, MUTED);
+                } else if app.update_checking {
+                    text(ui, 440., cy_upd, "Checking GitHub releases…", 13.5, MUTED);
+                } else if let Some((err, url)) = app.update_error.clone() {
+                    let short: String = err.chars().take(48).collect();
+                    text(ui, 440., cy_upd, short, 13.0, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+                    if crate::updates::is_valid_release_url(&url)
+                        && button(ui, rect(760., 914. + oy, 104., 28.), "GitHub ↗", false)
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
                 } else {
                     match app.update_status.clone() {
                         None => text(
                             ui,
                             440.,
-                            898. + oy,
-                            format!("Version {} · manual check only", env!("CARGO_PKG_VERSION")),
+                            cy_upd,
+                            format!(
+                                "Version {} · {}",
+                                env!("CARGO_PKG_VERSION"),
+                                if v.auto_update {
+                                    "automatic updates enabled"
+                                } else {
+                                    "manual check"
+                                }
+                            ),
                             13.5,
                             MUTED,
                         ),
                         Some(crate::updates::UpdateCheck::UpToDate { latest, .. }) => text(
                             ui,
                             440.,
-                            898. + oy,
+                            cy_upd,
                             format!("Up to date (v{latest})"),
                             13.5,
                             Color32::from_rgb(0x00, 0xE0, 0x90),
                         ),
-                        Some(crate::updates::UpdateCheck::Available { latest, url, .. }) => {
+                        Some(crate::updates::UpdateCheck::Available {
+                            latest,
+                            url,
+                            assets,
+                            ..
+                        }) => {
                             text(
                                 ui,
                                 440.,
-                                898. + oy,
+                                cy_upd,
                                 format!("Update available: v{latest}"),
                                 13.5,
                                 Color32::from_rgb(0xE0, 0xA8, 0x2E),
                             );
-                            if button(ui, rect(626., 884. + oy, 118., 28.), "Download ↗", true) {
+                            if button(
+                                ui,
+                                rect(626., 914. + oy, 142., 28.),
+                                "Download & Install",
+                                true,
+                            ) {
+                                do_upd_download = Some((latest, url.clone(), assets));
+                            }
+                            if button(ui, rect(778., 914. + oy, 96., 28.), "GitHub ↗", false) {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                             }
                         }
                         Some(crate::updates::UpdateCheck::Error(err)) => {
-                            text(ui, 440., 898. + oy, err, 13.5, MUTED);
+                            text(ui, 440., cy_upd, err, 13.5, MUTED);
                         }
                     }
                 }
-                if button(ui, rect(258., 924. + oy, 168., 28.), "Open data folder", false) {
+                if button(ui, rect(258., 956. + oy, 168., 28.), "Open data folder", false) {
                     if let Some(dir) = session::path("") {
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
                     }
                 }
-                if button(ui, rect(436., 924. + oy, 168., 28.), "Copy diagnostics", false) {
+                if button(ui, rect(436., 956. + oy, 168., 28.), "Copy diagnostics", false) {
                     let backend = if cfg!(feature = "wgpu-backend") {
                         "wgpu"
                     } else {
@@ -1807,7 +1895,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     text(
                         ui,
                         618.,
-                        938. + oy,
+                        970. + oy,
                         msg,
                         13.5,
                         Color32::from_rgb(0x00, 0xE0, 0x90),
@@ -1816,17 +1904,17 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 text(
                     ui,
                     258.,
-                    964. + oy,
-                    "Checks GitHub only when clicked. Diagnostics exclude Steam IDs and local paths.",
+                    996. + oy,
+                    "Updates are verified with SHA-256 before installing. Diagnostics exclude Steam IDs and local paths.",
                     13.5,
                     MUTED,
                 );
-                text(ui, 256., 1004. + oy, "Appearance & Layout", 16., accent_hover());
-                text(ui, 256., 1038. + oy, "Accent theme:", 14., WHITE);
+                text(ui, 256., 1036. + oy, "Appearance & Layout", 16., accent_hover());
+                text(ui, 256., 1070. + oy, "Accent theme:", 14., WHITE);
                 let mut accent_idx = v.accent_theme.index();
                 combo(
                     ui,
-                    rect(413., 1024. + oy, 220., 28.),
+                    rect(413., 1056. + oy, 220., 28.),
                     "accent-theme",
                     &[
                         "DayZ Red (Classic)",
@@ -1844,22 +1932,22 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 check(
                     ui,
                     258.,
-                    1070. + oy,
+                    1102. + oy,
                     "Compact Pro server table (30px rows, shows ~40% more servers)",
                     &mut v.compact_servers,
                     "compact-servers",
                 );
-                text(ui, 256., 1106. + oy, "DayZ Game Config", 16., accent_hover());
+                text(ui, 256., 1138. + oy, "DayZ Game Config", 16., accent_hover());
                 let open_cfg_clicked = button(
                     ui,
-                    rect(258., 1128. + oy, 250., 28.),
+                    rect(258., 1160. + oy, 250., 28.),
                     "Open DayZ Config & FPS Tweaker…",
                     false,
                 );
                 text(
                     ui,
                     522.,
-                    1142. + oy,
+                    1174. + oy,
                     "Backup keybinds/HUD & tune FPS safely",
                     13.5,
                     MUTED,
@@ -1890,6 +1978,15 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
             });
         if open_cfg {
             app.open_config_modal();
+        }
+        if do_upd_check {
+            app.start_update_check(true);
+        }
+        if let Some((latest, url, assets)) = do_upd_download {
+            app.start_update_download(latest, url, assets, true);
+        }
+        if do_upd_apply {
+            app.apply_staged_update_now(ui.ctx(), true);
         }
     }
     if app.views.preferences() != before && !app.safe_mode && !app.offline() {
@@ -2541,5 +2638,11 @@ mod tests {
         let json = r#"{"default_page":2,"after_start":0,"watched":[],"favorites":[],"steam_links":true}"#;
         let prefs: Preferences = serde_json::from_str(json).unwrap();
         assert!(prefs.fast_join);
+    }
+    #[test]
+    fn legacy_preferences_default_auto_update_enabled() {
+        let json = r#"{"default_page":2,"after_start":0,"watched":[],"favorites":[],"steam_links":true}"#;
+        let prefs: Preferences = serde_json::from_str(json).unwrap();
+        assert!(prefs.auto_update);
     }
 }

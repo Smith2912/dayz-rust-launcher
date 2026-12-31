@@ -443,6 +443,22 @@ impl LauncherApp {
         if self.tab == ServerList::Favorites {
             return;
         }
+        if self.tab == ServerList::Lan {
+            let generation = self.steam.generation;
+            let tx_l = self.tx.clone();
+            let ctx_l = self.ui_context.clone();
+            let _ = std::thread::Builder::new()
+                .name("lan-loopback-probe".into())
+                .spawn(move || {
+                    let found = super::a2s_engine::probe_loopback_servers(
+                        std::time::Duration::from_millis(350),
+                    );
+                    if !found.is_empty() {
+                        let _ = tx_l.send(super::GuiEvent::LanProbed(generation, found));
+                        ctx_l.request_repaint();
+                    }
+                });
+        }
         let source = self.tab;
         if let Some(&generation) = self.steam.streams.get(&source) {
             self.steam.generation = generation;

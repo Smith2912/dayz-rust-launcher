@@ -20,6 +20,28 @@ pub struct ModEntry {
     pub(super) expanded: bool,
     meta: serde_json::Value,
     signatures_present: bool,
+    pub(super) local_name: Option<String>,
+}
+
+impl ModEntry {
+    pub(super) fn match_names(&self) -> Vec<String> {
+        let norm = |s: &str| s.trim().trim_start_matches('@').trim().to_ascii_lowercase();
+        let mut out = Vec::with_capacity(3);
+        let push_unique = |vec: &mut Vec<String>, raw: &str| {
+            let n = norm(raw);
+            if !n.is_empty() && !vec.iter().any(|existing| existing == &n) {
+                vec.push(n);
+            }
+        };
+        push_unique(&mut out, &self.display);
+        if let Some(ln) = &self.local_name {
+            push_unique(&mut out, ln);
+        }
+        if let Some(fname) = Path::new(&self.path).file_name().and_then(|s| s.to_str()) {
+            push_unique(&mut out, fname);
+        }
+        out
+    }
 }
 
 /// Report paired signature files separately from trust or server acceptance.
@@ -42,6 +64,20 @@ fn has_signatures(dir: &Path) -> bool {
     }
     !pbos.is_empty() && pbos.iter().all(|p| signed.contains(p))
 }
+#[cfg(test)]
+pub(super) fn entry_for_test(path: &str, display: &str, local_name: Option<&str>) -> ModEntry {
+    let mut m = entry(path.to_owned(), display.to_owned(), None);
+    m.local_name = local_name.map(str::to_owned);
+    m
+}
+
+fn is_local_mod_dir(dir: &Path) -> bool {
+    dir.join("addons").is_dir()
+        || dir.join("mod.cpp").is_file()
+        || dir.join("meta.cpp").is_file()
+        || dir.join("config.cpp").is_file()
+}
+
 fn entry(path: String, display: String, steam_id: Option<u64>) -> ModEntry {
     ModEntry {
         path,
@@ -52,6 +88,7 @@ fn entry(path: String, display: String, steam_id: Option<u64>) -> ModEntry {
         expanded: false,
         meta: serde_json::Value::Null,
         signatures_present: false,
+        local_name: None,
     }
 }
 
@@ -126,35 +163,79 @@ pub fn scan_mods_fast(
             }
         }
     }
-    if let Some(local) = json("Local.json")["userDirectories"].as_array() {
-        for path in local.iter().filter_map(|v| v.as_str()) {
-            let dir = Path::new(path);
-            if !dir.is_dir() {
+    // Auto-discover direct `@*` local mods placed inside the DayZ game directory.
+    if let Ok(entries) = std::fs::read_dir(game_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case("!Workshop") || name.eq_ignore_ascii_case("!dzbl") {
                 continue;
             }
-            let target = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-            if let Some(i) = seen.get(&target) {
-                out[*i].aliases.push(path.into());
+            let Some(label) = name.strip_prefix('@') else {
+                continue;
+            };
+            let dir = e.path();
+            if !dir.is_dir() || !is_local_mod_dir(&dir) || name.contains([';', '"']) {
                 continue;
             }
-            let name = dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .trim_start_matches('@')
-                .to_owned();
-            if let Some(m) = out
-                .iter_mut()
-                .find(|m| m.display.eq_ignore_ascii_case(&name) && m.meta.is_null())
-            {
-                m.aliases.push(m.path.clone());
-                m.path = path.into();
-                m.steam_id = None;
+            let target = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if seen.contains_key(&target) {
                 continue;
             }
+            let mut m = entry(name.clone(), label.to_owned(), None);
+            m.local_name = read_meta_name(&dir.display().to_string());
             seen.insert(target, out.len());
-            out.push(entry(path.into(), name, None));
+            out.push(m);
         }
+    }
+    // Merge local mods from BOTH `userDirectories` and `knownLocalMods` in vanilla Local.json.
+    let local_json = json("Local.json");
+    let mut local_paths = Vec::new();
+    for key in ["userDirectories", "knownLocalMods"] {
+        if let Some(arr) = local_json[key].as_array() {
+            for p in arr.iter().filter_map(|v| v.as_str()) {
+                local_paths.push(p);
+            }
+        }
+    }
+    for path in local_paths {
+        let dir = Path::new(path);
+        if !dir.is_dir() {
+            continue;
+        }
+        let target = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        if let Some(i) = seen.get(&target) {
+            if !out[*i].aliases.iter().any(|a| a.eq_ignore_ascii_case(path))
+                && !out[*i].path.eq_ignore_ascii_case(path)
+            {
+                out[*i].aliases.push(path.into());
+            }
+            if out[*i].local_name.is_none() {
+                out[*i].local_name = read_meta_name(path);
+            }
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .trim_start_matches('@')
+            .to_owned();
+        if let Some(pos) = out
+            .iter()
+            .position(|m| m.display.eq_ignore_ascii_case(&name) && m.meta.is_null())
+        {
+            let m = &mut out[pos];
+            m.aliases.push(m.path.clone());
+            m.path = path.into();
+            m.steam_id = None;
+            m.local_name = read_meta_name(path);
+            seen.insert(target, pos);
+            continue;
+        }
+        let mut m = entry(path.into(), name, None);
+        m.local_name = read_meta_name(path);
+        seen.insert(target, out.len());
+        out.push(m);
     }
     out.sort_by_cached_key(|m| m.display.to_lowercase());
     out
@@ -655,10 +736,10 @@ pub(super) fn local_dialog(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 app.local_path = p.display().to_string();
             }
         }
-        let path = Path::new(app.local_path.trim());
+        let path = PathBuf::from(app.local_path.trim());
         let valid = path.is_absolute()
             && path.is_dir()
-            && (watching || path.join("addons").is_dir())
+            && (watching || is_local_mod_dir(&path))
             && !app.local_path.contains([';', '"']);
         if ui
             .add_enabled(
@@ -676,22 +757,8 @@ pub(super) fn local_dialog(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     }
                     refresh(app);
                 }
-            } else if !app
-                .mod_list
-                .iter()
-                .any(|m| matches_path(m, app.local_path.trim()))
-            {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .trim_start_matches('@')
-                    .to_owned();
-                app.session.local.push(app.local_path.trim().to_owned());
-                let mut local = entry(app.local_path.trim().to_owned(), name, None);
-                local.signatures_present = has_signatures(path);
-                app.mod_list.push(local);
-                app.save_session();
+            } else {
+                let _ = register_local_mod(app, &path);
             }
             app.local_path.clear();
             added = true;
@@ -2775,6 +2842,36 @@ pub(super) fn merge_steam_workshop(app: &mut LauncherApp) {
         app.recompute_mod_graph();
     }
 }
+pub(super) fn register_local_mod(app: &mut LauncherApp, dir: &Path) -> Option<String> {
+    if !dir.is_absolute() || !dir.is_dir() || !is_local_mod_dir(dir) {
+        return None;
+    }
+    let stored = dir.display().to_string();
+    if stored.contains([';', '"', '\0', '\n', '\r']) {
+        return None;
+    }
+    if let Some(existing) = app.mod_list.iter().find(|m| matches_path(m, &stored)) {
+        return Some(existing.path.clone());
+    }
+    let name = dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim_start_matches('@')
+        .to_owned();
+    if !app.session.local.iter().any(|p| p.eq_ignore_ascii_case(&stored)) {
+        app.session.local.push(stored.clone());
+    }
+    let mut local = entry(stored.clone(), name, None);
+    local.local_name = read_meta_name(&stored);
+    local.signatures_present = has_signatures(dir);
+    app.mod_list.push(local);
+    app.recompute_mod_graph();
+    app.trigger_mod_graph_scan();
+    app.save_session();
+    Some(stored)
+}
+
 pub(super) fn add_local_paths(mods: &mut Vec<ModEntry>, paths: &[String]) {
     for path in paths {
         let p = Path::new(path);
@@ -2786,6 +2883,7 @@ pub(super) fn add_local_paths(mods: &mut Vec<ModEntry>, paths: &[String]) {
                 .trim_start_matches('@')
                 .to_owned();
             let mut m = entry(path.clone(), name, None);
+            m.local_name = read_meta_name(path);
             m.signatures_present = has_signatures(p);
             mods.push(m);
         }
