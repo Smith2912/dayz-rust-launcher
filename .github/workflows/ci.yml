@@ -27,6 +27,23 @@ jobs:
         shell: pwsh
         run: .\build.ps1 -Release
 
+      - name: Package Windows installer & archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\package.ps1 -RequireInstaller
+          foreach ($f in @('dist\DayZLauncher-Rust-Setup.exe', 'dist\DayZLauncher-Rust.zip', 'dist\DayZLauncher-ServerTools.zip', 'dist\SHA256SUMS.txt')) {
+              if (-not (Test-Path -LiteralPath $f)) { throw "Missing package output: $f" }
+          }
+          $sums = Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
+          foreach ($line in $sums) {
+              if ($line -match '^([A-Fa-f0-9]{64})\s+(.+)$') {
+                  $expected = $matches[1].ToUpperInvariant()
+                  $actual = (Get-FileHash -LiteralPath (Join-Path 'dist' $matches[2].Trim()) -Algorithm SHA256).Hash.ToUpperInvariant()
+                  if ($actual -ne $expected) { throw "SHA-256 mismatch for $($matches[2])" }
+              }
+          }
+
       - name: Self-test Publish-DayZMods.ps1
         shell: pwsh
         run: |

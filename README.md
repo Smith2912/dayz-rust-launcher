@@ -6,7 +6,7 @@
 
 I rebuilt the DayZ launcher for Windows to make it easier to switch between modded servers. Pick a server and click **Join**. The launcher works out which mods you need, gets them through Steam and starts DayZ with them in the right order. Your usual mod list stays intact.
 
-**[Download for Windows](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip)** · [How to play](#how-to-play) · [Vanilla comparison](#vanilla-vs-dayz-rust-launcher) · [Benchmarks](#benchmarks) · [Screenshots](#screenshots) · [Release notes](https://github.com/Smith2912/dayz-rust-launcher/releases/latest)
+**[Download Windows Installer (Recommended)](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust-Setup.exe)** · [Portable ZIP](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip) · [How to play](#how-to-play) · [Vanilla comparison](#vanilla-vs-dayz-rust-launcher) · [Benchmarks](#benchmarks) · [Screenshots](#screenshots) · [Release notes](https://github.com/Smith2912/dayz-rust-launcher/releases/latest)
 
 ## New features and improvements
 
@@ -52,8 +52,9 @@ I rebuilt the DayZ launcher for Windows to make it easier to switch between modd
 You need 64-bit Windows, Steam and a copy of DayZ. You can keep the official launcher installed.
 
 1. Sign in to Steam and make sure DayZ is installed and up to date.
-2. [Download DayZLauncher-Rust.zip](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip). Right-click it, choose **Extract All** and keep the files together in their own folder.
-3. Open **dayz-launcher-rs.exe**. Go to **Servers** and search for a server by name or address.
+2. [Download DayZLauncher-Rust-Setup.exe](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust-Setup.exe) and run it. Click **Next → Install → Finish** — no admin prompt and no ZIP extraction needed. (It automatically detects Steam and DayZ, creates Desktop and Start Menu shortcuts, safely updates older installs without losing your settings or presets, and uninstalls cleanly from Windows Settings.)
+   - *Prefer no installer?* Grab the [Portable ZIP](https://github.com/Smith2912/dayz-rust-launcher/releases/latest/download/DayZLauncher-Rust.zip), right-click it, choose **Extract All**, and keep the files together in one folder.
+3. Open **DayZ Rust Launcher** from your Desktop or Start Menu. Go to **Servers** and search for a server by name or address.
 4. Click **Join** or double-click the server. Enter the server password or approve missing mods if asked. The launcher waits for Steam to finish before starting DayZ.
 
 Windows may show an “Unknown publisher” warning because I haven’t digitally signed the app. [How to check your download](docs/technical-guide.md#check-the-windows-download)
