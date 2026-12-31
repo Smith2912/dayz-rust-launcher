@@ -38,10 +38,21 @@ const PORTABLE_UPDATER_SCRIPT: &str = r#"param(
     [switch]$Relaunch
 )
 $ErrorActionPreference = 'Stop'
+function Get-Sha256Hex([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return [System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
 if ($ParentPid -gt 0) {
     Wait-Process -Id $ParentPid -Timeout 20 -ErrorAction SilentlyContinue
 }
-$zipHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipHash = Get-Sha256Hex $ZipPath
 if ($zipHash -ne $ExpectedSha256.ToLowerInvariant()) {
     exit 2
 }
@@ -50,8 +61,8 @@ $extractDir = Join-Path $stageParent ("extract-" + [guid]::NewGuid().ToString("N
 $exePath = Join-Path $TargetDir 'dayz-launcher-rs.exe'
 $oldExePath = Join-Path $TargetDir 'dayz-launcher-rs.exe.old'
 try {
-    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $extractDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $extractDir)
     $sumsPath = Join-Path $extractDir 'SHA256SUMS.txt'
     if (-not (Test-Path -LiteralPath $sumsPath)) {
         throw "Missing SHA256SUMS.txt inside update ZIP"
@@ -66,7 +77,7 @@ try {
             if (-not (Test-Path -LiteralPath $candidate)) {
                 throw "Missing extracted file: $name"
             }
-            $got = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+            $got = Get-Sha256Hex $candidate
             if ($got -ne $exp) {
                 throw "SHA-256 mismatch for extracted file: $name"
             }
@@ -771,7 +782,8 @@ pub fn apply_staged_update(
             fs::write(&script_path, PORTABLE_UPDATER_SCRIPT)
                 .map_err(|e| format!("Could not write portable updater script: {e}"))?;
             let mut cmd = Command::new("powershell.exe");
-            cmd.args([
+            cmd.env_remove("PSModulePath")
+                .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
@@ -968,10 +980,11 @@ mod tests {
 
         let zip_path = stage_dir.join(PORTABLE_ASSET_NAME);
         let status = Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(format!(
-                "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
-                src_dir.join("*").display(),
+                "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
+                src_dir.display(),
                 zip_path.display()
             ))
             .status()
@@ -979,10 +992,11 @@ mod tests {
         assert!(status.success());
         let zip_sha = sha256_file(&zip_path).unwrap();
 
-        // Spawn a short-lived script using a non-running parent PID (0 = skip wait).
+        // Spawn with a bogus PSModulePath to confirm zero dependency on auto-loaded modules.
         let script_path = stage_dir.join("apply-portable.ps1");
         fs::write(&script_path, PORTABLE_UPDATER_SCRIPT).unwrap();
         let run = Command::new("powershell.exe")
+            .env("PSModulePath", r"C:\nonexistent")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
