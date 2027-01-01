@@ -89,10 +89,24 @@ pub struct ModGraphReport {
 }
 
 impl ModGraphReport {
+    pub fn missing_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| matches!(i, ModIssue::MissingDependency { .. }))
+            .count()
+    }
+
     pub fn load_order_count(&self) -> usize {
         self.issues
             .iter()
             .filter(|i| matches!(i, ModIssue::LoadOrder { .. }))
+            .count()
+    }
+
+    pub fn collision_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| matches!(i, ModIssue::PrefixCollision { .. } | ModIssue::PatchCollision { .. }))
             .count()
     }
 }
@@ -1686,6 +1700,77 @@ pub fn is_safe_order_improvement(
     Some((before_count, after_count))
 }
 
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictStrategy {
+    KeepWorkshop,
+    KeepLocal,
+    KeepEarlier,
+}
+
+/// Returns sorted enabled mod indices to disable so every `PrefixCollision`
+/// and `PatchCollision` in `report` is resolved.
+pub fn compute_conflict_disables(
+    mods: &[ModScanInput],
+    is_workshop: &[bool],
+    report: &ModGraphReport,
+    strategy: ConflictStrategy,
+) -> Vec<usize> {
+    let n = mods.len();
+    let mut dependents: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); n];
+    if !report.dep_reqs.is_empty() {
+        for (providers, user) in &report.dep_reqs {
+            if *user >= n {
+                continue;
+            }
+            for &dep in providers {
+                if dep < n && dep != *user {
+                    dependents[dep].insert(*user);
+                }
+            }
+        }
+    } else {
+        for &(dep, user) in &report.dep_edges {
+            if dep < n && user < n && dep != user {
+                dependents[dep].insert(user);
+            }
+        }
+    }
+    let dependents_count: Vec<usize> = dependents.into_iter().map(|s| s.len()).collect();
+    let keep_rank = |i: usize| -> (u8, usize, usize) {
+        let ws = is_workshop.get(i).copied().unwrap_or(false);
+        match strategy {
+            ConflictStrategy::KeepEarlier => (0, 0, i),
+            ConflictStrategy::KeepWorkshop => (u8::from(!ws), usize::MAX - dependents_count[i], i),
+            ConflictStrategy::KeepLocal => (u8::from(ws), usize::MAX - dependents_count[i], i),
+        }
+    };
+
+    let mut disabled = vec![false; n];
+    for issue in &report.issues {
+        let group = match issue {
+            ModIssue::PrefixCollision { mods: group, .. }
+            | ModIssue::PatchCollision { mods: group, .. } => group,
+            _ => continue,
+        };
+        let active: Vec<usize> = group
+            .iter()
+            .map(|(i, _)| *i)
+            .filter(|&i| i < n && mods[i].enabled && !disabled[i])
+            .collect();
+        if active.len() <= 1 {
+            continue;
+        }
+        let keep = *active.iter().min_by_key(|&&i| keep_rank(i)).unwrap();
+        for i in active {
+            if i != keep {
+                disabled[i] = true;
+            }
+        }
+    }
+    (0..n).filter(|&i| disabled[i]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2634,5 +2719,115 @@ class CfgPatches {
         let mut rev = alpha.clone();
         rev.reverse();
         verify_order("REVERSE", &rev);
+
+        let is_ws: Vec<bool> = inputs
+            .iter()
+            .map(|m| {
+                let lower = m.path.to_ascii_lowercase();
+                lower.contains(r"\workshop\content\221100\")
+                    || lower.starts_with(r"!dzbl\")
+                    || lower.starts_with("!workshop")
+            })
+            .collect();
+        for strategy in [
+            ConflictStrategy::KeepWorkshop,
+            ConflictStrategy::KeepLocal,
+            ConflictStrategy::KeepEarlier,
+        ] {
+            let disable = compute_conflict_disables(&inputs, &is_ws, &report, strategy);
+            let mut next = inputs.clone();
+            for &i in &disable {
+                next[i].enabled = false;
+            }
+            let after_col = analyze(&next, &cache);
+            let order_fix = compute_reordered_indices(next.len(), &after_col);
+            let reordered_next: Vec<ModScanInput> =
+                order_fix.into_iter().map(|i| next[i].clone()).collect();
+            let final_rep = analyze(&reordered_next, &cache);
+            println!(
+                "CONFLICT STRATEGY {strategy:?}: disabled={} -> missing={} order={} collisions={}",
+                disable.len(),
+                final_rep.missing_count(),
+                final_rep.load_order_count(),
+                final_rep.collision_count()
+            );
+            assert_eq!(
+                final_rep.collision_count(),
+                0,
+                "{strategy:?} left collisions: {:?}",
+                final_rep.issues
+            );
+            if strategy == ConflictStrategy::KeepWorkshop {
+                assert_eq!(final_rep.missing_count(), 0, "KeepWorkshop left missing deps");
+                assert_eq!(final_rep.load_order_count(), 0, "KeepWorkshop left order issues");
+            }
+        }
+    }
+
+    #[test]
+    fn conflict_disables_respects_all_three_strategies_and_clears_collisions() {
+        let mut entries = FxHashMap::default();
+        let mut add = |path: &str, prefix: Option<&str>, patches: &[&str], reqs: &[&str]| {
+            entries.insert(
+                path.to_ascii_lowercase(),
+                ModScanInfo {
+                    addons_mtime: None,
+                    pbo_count: 1,
+                    pbos: vec![PboMeta {
+                        file_name: "a.pbo".into(),
+                        prefix: prefix.map(str::to_owned),
+                        patches: patches.iter().map(|s| (*s).to_owned()).collect(),
+                        required_addons: reqs.iter().map(|s| (*s).to_owned()).collect(),
+                    }],
+                },
+            );
+        };
+        // 0: localA (collides on "shared3" with 1 and 2)
+        add(r"P:\@localA", Some("shared3"), &["shared3_cfg"], &[]);
+        // 1: localB (collides on "shared3" with 0 and 2, depended on by 5)
+        add(r"P:\@localB", Some("shared3"), &["shared3_cfg"], &[]);
+        // 2: wsShared (Workshop copy of "shared3")
+        add(r"!dzbl\@wsShared_1", Some("shared3"), &["shared3_cfg"], &[]);
+        // 3: localDup (collides on "dup2" with 4)
+        add(r"P:\@localDup", Some("dup2"), &["dup2_cfg"], &[]);
+        // 4: wsDup (Workshop copy of "dup2")
+        add(r"!dzbl\@wsDup_2", Some("dup2"), &["dup2_cfg"], &[]);
+        // 5: consumer (depends on "shared3_cfg", no conflicts)
+        add(r"P:\@localClean", Some("clean"), &["clean_cfg"], &["shared3_cfg"]);
+
+        let cache = ModGraphCache { entries };
+        let mods = vec![
+            ModScanInput { path: r"P:\@localA".into(), display: "localA".into(), enabled: true },
+            ModScanInput { path: r"P:\@localB".into(), display: "localB".into(), enabled: true },
+            ModScanInput { path: r"!dzbl\@wsShared_1".into(), display: "wsShared".into(), enabled: true },
+            ModScanInput { path: r"P:\@localDup".into(), display: "localDup".into(), enabled: true },
+            ModScanInput { path: r"!dzbl\@wsDup_2".into(), display: "wsDup".into(), enabled: true },
+            ModScanInput { path: r"P:\@localClean".into(), display: "localClean".into(), enabled: true },
+        ];
+        let is_ws = vec![false, false, true, false, true, false];
+        let rep = analyze(&mods, &cache);
+        assert_eq!(rep.collision_count(), 2);
+
+        // KeepWorkshop keeps 2 & 4, disables 0, 1, 3, and preserves non-conflicting local 5.
+        let d_ws = compute_conflict_disables(&mods, &is_ws, &rep, ConflictStrategy::KeepWorkshop);
+        assert_eq!(d_ws, vec![0, 1, 3]);
+        let mut m_ws = mods.clone();
+        for &i in &d_ws { m_ws[i].enabled = false; }
+        assert_eq!(analyze(&m_ws, &cache).collision_count(), 0);
+        assert!(m_ws[5].enabled);
+
+        // KeepLocal keeps 0 (earlier local tie with 1) & 3, disables 1, 2, 4.
+        let d_loc = compute_conflict_disables(&mods, &is_ws, &rep, ConflictStrategy::KeepLocal);
+        assert_eq!(d_loc, vec![1, 2, 4]);
+        let mut m_loc = mods.clone();
+        for &i in &d_loc { m_loc[i].enabled = false; }
+        assert_eq!(analyze(&m_loc, &cache).collision_count(), 0);
+
+        // KeepEarlier strictly keeps 0 & 3, disables 1, 2, 4.
+        let d_early = compute_conflict_disables(&mods, &is_ws, &rep, ConflictStrategy::KeepEarlier);
+        assert_eq!(d_early, vec![1, 2, 4]);
+        let mut m_early = mods;
+        for &i in &d_early { m_early[i].enabled = false; }
+        assert_eq!(analyze(&m_early, &cache).collision_count(), 0);
     }
 }

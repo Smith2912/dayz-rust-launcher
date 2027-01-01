@@ -968,6 +968,8 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
         {
             app.mod_graph_open = true;
             app.mod_graph_notice = None;
+            app.mod_graph_conflict_menu = None;
+            app.mod_graph_resolve_menu = false;
             app.recompute_mod_graph();
             if !app.offline() {
                 app.trigger_mod_graph_scan();
@@ -1160,6 +1162,7 @@ fn row(
     warnings: Option<&[String]>,
     update_id: &mut Option<u64>,
     toggled: &mut bool,
+    open_graph: &mut bool,
 ) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 41.), Sense::hover());
     if !ui.is_rect_visible(r) && !m.expanded {
@@ -1167,13 +1170,29 @@ fn row(
     }
     let c = r.center().y - 0.5;
     let left = r.left();
+    let has_warnings = warnings.is_some_and(|w| !w.is_empty());
+    let mut toggle_right = r.right() - 54.;
+    if let Some(d) = dl {
+        if d.downloading || d.pending {
+            toggle_right = (r.right() - 70. - 152.).min(toggle_right);
+        } else if d.needs_update {
+            toggle_right = (r.right() - 70. - 76.).min(toggle_right);
+        }
+    }
+    if has_warnings {
+        let mut badge_right = r.right() - 70.;
+        if let Some(d) = dl {
+            if d.downloading || d.pending {
+                badge_right -= 152.;
+            } else if d.needs_update {
+                badge_right -= 76.;
+            }
+        }
+        toggle_right = toggle_right.min(badge_right - 28.);
+    }
+    let toggle_left = left + if m.enabled { 21. } else { 0. };
     let toggle = ui.interact(
-        rect(
-            left + if m.enabled { 21. } else { 0. },
-            r.top(),
-            r.width() - if m.enabled { 75. } else { 54. },
-            41.,
-        ),
+        rect(toggle_left, r.top(), (toggle_right - toggle_left).max(40.), 41.),
         ui.id().with(("toggle", &m.path)),
         Sense::click(),
     );
@@ -1325,8 +1344,16 @@ fn row(
             FontId::proportional(13.),
             Color32::from_rgb(0xFF, 0xD2, 0x6A),
         );
-        ui.interact(warn_r, ui.id().with(("mod-warn", &m.path)), Sense::hover())
-            .on_hover_text(ws.join("\n"));
+        let warn_resp = ui
+            .interact(warn_r, ui.id().with(("mod-warn", &m.path)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{}\n\nClick to open Dependencies & Conflicts",
+                ws.join("\n")
+            ));
+        if warn_resp.clicked() {
+            *open_graph = true;
+        }
     }
     chevron(ui, pos2(r.right() - 26., c), m.expanded, TEXT);
     if toggle.on_hover_text(&m.path).clicked() {
@@ -1605,6 +1632,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let mut command = None;
     let mut toggled = false;
     let mut update_id = None;
+    let mut open_graph = false;
     ui.spacing_mut().scroll.floating = true;
     ui.spacing_mut().scroll.bar_width = 6.;
     ui.spacing_mut().scroll.floating_width = 6.;
@@ -1772,6 +1800,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         warnings,
                         &mut update_id,
                         &mut toggled,
+                        &mut open_graph,
                     );
                 }
                 if skipped > 0. {
@@ -1874,6 +1903,13 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
         toggled = true;
     }
     if toggled {
+        app.recompute_mod_graph();
+    }
+    if open_graph {
+        app.mod_graph_open = true;
+        app.mod_graph_notice = None;
+        app.mod_graph_conflict_menu = None;
+        app.mod_graph_resolve_menu = false;
         app.recompute_mod_graph();
     }
     if app.mod_graph_open {
@@ -2086,13 +2122,66 @@ fn workshop_updates_modal(ctx: &egui::Context, app: &mut LauncherApp) {
     }
 }
 
+fn is_workshop_mod(m: &ModEntry) -> bool {
+    m.steam_id.is_some()
+        || m.path.starts_with("!Workshop")
+        || m.path.to_ascii_lowercase().starts_with("!dzbl\\")
+        || m.path.starts_with("steam:")
+}
+
 fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
+    use crate::mod_graph::{ConflictStrategy, ModIssue};
     let screen = ctx.screen_rect();
     let mut close = false;
     let mut rescan = false;
     let mut enable_path: Option<String> = None;
     let mut fix_all = false;
     let mut fix_single: Option<(String, String)> = None;
+    let mut disable_paths: Vec<String> = Vec::new();
+    let mut resolve_strategy: Option<ConflictStrategy> = None;
+    let mut do_undo = false;
+    let mut conflict_toggle: Option<usize> = None;
+    let mut conflict_anchor: Option<Rect> = None;
+    let mut conflict_menu_items: Vec<(String, Vec<String>)> = Vec::new();
+    let mut resolve_anchor: Option<Rect> = None;
+    let mut resolve_toggle = false;
+    let mut has_mixed_collision = false;
+
+    if let Some(ci) = app.mod_graph_conflict_menu {
+        let valid = matches!(
+            app.mod_graph_report.issues.get(ci),
+            Some(ModIssue::PrefixCollision { .. } | ModIssue::PatchCollision { .. })
+        );
+        if !valid || app.mod_graph_scanning {
+            app.mod_graph_conflict_menu = None;
+        }
+    }
+    if app.mod_graph_scanning || app.mod_graph_report.collision_count() == 0 {
+        app.mod_graph_resolve_menu = false;
+    }
+
+    for issue in &app.mod_graph_report.issues {
+        if let ModIssue::PrefixCollision { mods, .. } | ModIssue::PatchCollision { mods, .. } = issue
+        {
+            let mut has_ws = false;
+            let mut has_local = false;
+            for &(mi, _) in mods {
+                if let Some(m) = app.mod_list.get(mi) {
+                    if is_workshop_mod(m) {
+                        has_ws = true;
+                    } else {
+                        has_local = true;
+                    }
+                }
+            }
+            if has_ws && has_local {
+                has_mixed_collision = true;
+                break;
+            }
+        }
+    }
+
+    let any_popup_open = app.mod_graph_conflict_menu.is_some() || app.mod_graph_resolve_menu;
 
     egui::Area::new(egui::Id::new("mod-graph-modal"))
         .fixed_pos(screen.min)
@@ -2101,24 +2190,53 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
         .show(ctx, |ui| {
             let (bg, _) = ui.allocate_exact_size(screen.size(), Sense::click());
             shade(ui, bg, 185);
-            let box_w = 740.0_f32.min((screen.width() - 40.).max(400.));
+            let box_w = 820.0_f32.min((screen.width() - 40.).max(400.));
             let box_h = 460.0_f32.min((screen.height() - 60.).max(300.));
             let r = Rect::from_center_size(screen.center(), vec2(box_w, box_h));
             let x = r.left();
             let y = r.top();
             ui.painter().rect_filled(r, 0., Color32::from_gray(17));
-            border(ui, r, if app.mod_graph_report.issues.is_empty() { LINE } else { Color32::from_rgb(0xE0, 0xA8, 0x2E) });
+            border(
+                ui,
+                r,
+                if app.mod_graph_report.issues.is_empty() {
+                    LINE
+                } else {
+                    Color32::from_rgb(0xE0, 0xA8, 0x2E)
+                },
+            );
             ui.painter()
                 .rect_filled(rect(x, y, box_w, 40.), 0., Color32::from_gray(28));
             text(ui, x + 16., y + 20., "Mod Dependencies & PBO Conflicts", 16., WHITE);
             let sub = if app.mod_graph_scanning {
                 "Scanning PBO headers…".to_owned()
-            } else {
+            } else if app.mod_graph_report.issues.is_empty() {
                 format!(
-                    "Scanned {} mods · {} PBOs · {} issues",
+                    "{} mods · {} PBOs · All clear",
+                    app.mod_graph_report.scanned_mods, app.mod_graph_report.scanned_pbos
+                )
+            } else {
+                let mut parts: Vec<String> = Vec::new();
+                let miss = app.mod_graph_report.missing_count();
+                let ord = app.mod_graph_report.load_order_count();
+                let col = app.mod_graph_report.collision_count();
+                if miss > 0 {
+                    parts.push(format!("{miss} missing"));
+                }
+                if ord > 0 {
+                    parts.push(format!("{ord} order"));
+                }
+                if col > 0 {
+                    parts.push(format!(
+                        "{col} duplicate {}",
+                        if col == 1 { "conflict" } else { "conflicts" }
+                    ));
+                }
+                format!(
+                    "{} mods · {} PBOs · {}",
                     app.mod_graph_report.scanned_mods,
                     app.mod_graph_report.scanned_pbos,
-                    app.mod_graph_report.issues.len()
+                    parts.join(" · ")
                 )
             };
             ui.painter().display_text(
@@ -2164,6 +2282,24 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                             .size(14.),
                         );
                         return;
+                    }
+                    fn text_clipped(
+                        ui: &egui::Ui,
+                        clip_right: f32,
+                        tx: f32,
+                        ty: f32,
+                        value: impl AsRef<str>,
+                        size: f32,
+                        color: Color32,
+                    ) {
+                        let clip = rect(tx, ty - size, (clip_right - tx).max(16.), size * 2.2);
+                        ui.painter().with_clip_rect(clip).display_text(
+                            pos2(tx, ty),
+                            Align2::LEFT_CENTER,
+                            value.as_ref(),
+                            FontId::proportional(size),
+                            color,
+                        );
                     }
                     fn format_conflict_mods(
                         mods: &[(usize, String)],
@@ -2218,15 +2354,18 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                         hover_mods_heading: &'static str,
                         hover_items_heading: &'static str,
                     }
+                    #[allow(clippy::too_many_arguments)]
                     fn render_collision_row(
                         ui: &mut egui::Ui,
                         row_r: Rect,
                         row_resp: egui::Response,
+                        idx: usize,
+                        scanning: bool,
                         items: &[String],
                         mods: &[(usize, String)],
                         labels: CollisionLabels,
-                    ) {
-                        let (title, subtitle, hover) = if items.len() == 1 {
+                    ) -> bool {
+                        let (title, mut subtitle, hover) = if items.len() == 1 {
                             let item = &items[0];
                             let title = if mods.len() > 2 {
                                 format!(
@@ -2281,16 +2420,31 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                             );
                             (title, subtitle, Some(hover))
                         };
-                        text(
+                        let hint = if mods.len() == 2 {
+                            " — disable one"
+                        } else {
+                            " — keep only one"
+                        };
+                        if subtitle.len() + hint.len() <= 96 {
+                            subtitle.push_str(hint);
+                        }
+                        let clip_right = if scanning {
+                            row_r.right() - 10.
+                        } else {
+                            row_r.right() - 108.
+                        };
+                        text_clipped(
                             ui,
+                            clip_right,
                             row_r.left() + 10.,
                             row_r.center().y - 8.,
                             title,
                             13.,
                             Color32::from_rgb(0xFF, 0x99, 0x44),
                         );
-                        text(
+                        text_clipped(
                             ui,
+                            clip_right,
                             row_r.left() + 10.,
                             row_r.center().y + 9.,
                             subtitle,
@@ -2300,7 +2454,27 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                         if let Some(tip) = hover {
                             row_resp.on_hover_text(tip);
                         }
+                        if !scanning {
+                            let btn_r = rect(row_r.right() - 98., row_r.center().y - 12., 88., 24.);
+                            let resp = hit(ui, btn_r, ("mg-disable", idx));
+                            ui.painter().rect_filled(
+                                btn_r,
+                                0.,
+                                if resp.hovered() { LINE } else { BLACK },
+                            );
+                            border(ui, btn_r, LINE);
+                            ui.painter().display_text(
+                                btn_r.center() - vec2(0., 1.),
+                                Align2::CENTER_CENTER,
+                                "Disable…",
+                                FontId::proportional(13.),
+                                WHITE,
+                            );
+                            return resp.clicked();
+                        }
+                        false
                     }
+
                     for (idx, issue) in app.mod_graph_report.issues.iter().enumerate() {
                         let (row_r, row_resp) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
@@ -2310,22 +2484,29 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                             Color32::from_gray(22),
                         );
                         match issue {
-                            crate::mod_graph::ModIssue::MissingDependency {
+                            ModIssue::MissingDependency {
                                 mod_name,
                                 addon,
                                 provider,
                                 ..
                             } => {
-                                text(
+                                let clip_right = if !app.mod_graph_scanning && provider.is_some() {
+                                    row_r.right() - 130.
+                                } else {
+                                    row_r.right() - 10.
+                                };
+                                text_clipped(
                                     ui,
+                                    clip_right,
                                     row_r.left() + 10.,
                                     row_r.center().y - 8.,
                                     format!("Missing dependency in \"{mod_name}\""),
                                     13.,
                                     RED_HOVER,
                                 );
-                                text(
+                                text_clipped(
                                     ui,
+                                    clip_right,
                                     row_r.left() + 10.,
                                     row_r.center().y + 9.,
                                     match provider {
@@ -2351,23 +2532,30 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                     }
                                 }
                             }
-                            crate::mod_graph::ModIssue::LoadOrder {
+                            ModIssue::LoadOrder {
                                 mod_idx,
                                 mod_name,
                                 addon,
                                 dep_idx,
                                 dep_name,
                             } => {
-                                text(
+                                let clip_right = if app.mod_graph_scanning {
+                                    row_r.right() - 10.
+                                } else {
+                                    row_r.right() - 106.
+                                };
+                                text_clipped(
                                     ui,
+                                    clip_right,
                                     row_r.left() + 10.,
                                     row_r.center().y - 8.,
                                     format!("Load order: \"{mod_name}\" loads before \"{dep_name}\""),
                                     13.,
                                     Color32::from_rgb(0xFF, 0xC6, 0x5C),
                                 );
-                                text(
+                                text_clipped(
                                     ui,
+                                    clip_right,
                                     row_r.left() + 10.,
                                     row_r.center().y + 9.,
                                     format!("Requires addon \"{addon}\""),
@@ -2393,11 +2581,14 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                     };
                                 }
                             }
-                            crate::mod_graph::ModIssue::PrefixCollision { prefixes, mods } => {
-                                render_collision_row(
+                            ModIssue::PrefixCollision { prefixes, mods } => {
+                                let btn_r = rect(row_r.right() - 98., row_r.center().y - 12., 88., 24.);
+                                let clicked = render_collision_row(
                                     ui,
                                     row_r,
                                     row_resp,
+                                    idx,
+                                    app.mod_graph_scanning,
                                     prefixes,
                                     mods,
                                     CollisionLabels {
@@ -2411,12 +2602,49 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                         hover_items_heading: "Shared prefixes",
                                     },
                                 );
+                                if clicked {
+                                    conflict_toggle = Some(idx);
+                                }
+                                if app.mod_graph_conflict_menu == Some(idx) {
+                                    conflict_anchor = Some(btn_r);
+                                    for (pos, &(mi, ref mname)) in mods.iter().enumerate() {
+                                        let kind_label = app
+                                            .mod_list
+                                            .get(mi)
+                                            .map(|m| if is_workshop_mod(m) { "Workshop" } else { "Local" })
+                                            .unwrap_or("Local");
+                                        if mods.len() == 2 {
+                                            if let Some(p) = app.mod_list.get(mi).map(|m| m.path.clone()) {
+                                                conflict_menu_items.push((
+                                                    format!("Disable \"{mname}\" ({kind_label})"),
+                                                    vec![p],
+                                                ));
+                                            }
+                                        } else {
+                                            let others: Vec<String> = mods
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(k, _)| *k != pos)
+                                                .filter_map(|(_, &(oi, _))| {
+                                                    app.mod_list.get(oi).map(|m| m.path.clone())
+                                                })
+                                                .collect();
+                                            conflict_menu_items.push((
+                                                format!("Keep only \"{mname}\" ({kind_label})"),
+                                                others,
+                                            ));
+                                        }
+                                    }
+                                }
                             }
-                            crate::mod_graph::ModIssue::PatchCollision { patches, mods } => {
-                                render_collision_row(
+                            ModIssue::PatchCollision { patches, mods } => {
+                                let btn_r = rect(row_r.right() - 98., row_r.center().y - 12., 88., 24.);
+                                let clicked = render_collision_row(
                                     ui,
                                     row_r,
                                     row_resp,
+                                    idx,
+                                    app.mod_graph_scanning,
                                     patches,
                                     mods,
                                     CollisionLabels {
@@ -2430,9 +2658,42 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                         hover_items_heading: "Shared classes",
                                     },
                                 );
+                                if clicked {
+                                    conflict_toggle = Some(idx);
+                                }
+                                if app.mod_graph_conflict_menu == Some(idx) {
+                                    conflict_anchor = Some(btn_r);
+                                    for (pos, &(mi, ref mname)) in mods.iter().enumerate() {
+                                        let kind_label = app
+                                            .mod_list
+                                            .get(mi)
+                                            .map(|m| if is_workshop_mod(m) { "Workshop" } else { "Local" })
+                                            .unwrap_or("Local");
+                                        if mods.len() == 2 {
+                                            if let Some(p) = app.mod_list.get(mi).map(|m| m.path.clone()) {
+                                                conflict_menu_items.push((
+                                                    format!("Disable \"{mname}\" ({kind_label})"),
+                                                    vec![p],
+                                                ));
+                                            }
+                                        } else {
+                                            let others: Vec<String> = mods
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(k, _)| *k != pos)
+                                                .filter_map(|(_, &(oi, _))| {
+                                                    app.mod_list.get(oi).map(|m| m.path.clone())
+                                                })
+                                                .collect();
+                                            conflict_menu_items.push((
+                                                format!("Keep only \"{mname}\" ({kind_label})"),
+                                                others,
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                         }
-                        let _ = idx;
                     }
                 });
 
@@ -2471,27 +2732,160 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                 );
             }
             if !app.mod_graph_scanning
-                && button(ui, rect(x + 14., by, 122., 34.), "Rescan PBOs", false)
+                && button(ui, rect(x + 14., by, 116., 34.), "Rescan PBOs", false)
             {
                 rescan = true;
             }
+            let mut cursor_x = x + 140.;
+            let order_count = app.mod_graph_report.load_order_count();
+            let collision_count = app.mod_graph_report.collision_count();
+            if !app.mod_graph_scanning && order_count > 0 {
+                if button(ui, rect(cursor_x, by, 132., 34.), "Fix All Order", true) {
+                    fix_all = true;
+                }
+                cursor_x += 142.;
+            }
+            if !app.mod_graph_scanning && collision_count > 0 {
+                let res_r = rect(cursor_x, by, 160., 34.);
+                resolve_anchor = Some(res_r);
+                if button(ui, res_r, "Resolve Conflicts…", order_count == 0) {
+                    resolve_toggle = true;
+                }
+            }
             if !app.mod_graph_scanning
-                && app.mod_graph_report.load_order_count() > 0
-                && button(
-                    ui,
-                    rect(x + 148., by, 174., 34.),
-                    "Fix All Order Issues",
-                    true,
-                )
+                && app.mod_graph_undo.is_some()
+                && button(ui, rect(r.right() - 188., by, 72., 34.), "Undo", false)
             {
-                fix_all = true;
+                do_undo = true;
             }
             if button(ui, rect(r.right() - 108., by, 94., 34.), "Close", false)
-                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (!any_popup_open && ui.input(|i| i.key_pressed(egui::Key::Escape)))
             {
                 close = true;
             }
         });
+
+    if let Some(idx) = conflict_toggle {
+        app.mod_graph_conflict_menu = if app.mod_graph_conflict_menu == Some(idx) {
+            None
+        } else {
+            Some(idx)
+        };
+        app.mod_graph_resolve_menu = false;
+    }
+    if resolve_toggle {
+        app.mod_graph_resolve_menu = !app.mod_graph_resolve_menu;
+        app.mod_graph_conflict_menu = None;
+    }
+
+    if let (Some(anchor), false) = (conflict_anchor, conflict_menu_items.is_empty()) {
+        let row_h = 30.0_f32;
+        let max_len = conflict_menu_items
+            .iter()
+            .map(|(l, _)| l.len())
+            .max()
+            .unwrap_or(20);
+        let pop_w = (max_len as f32 * 7.2 + 28.).clamp(240., 460.);
+        let pop_h = conflict_menu_items.len() as f32 * row_h + 2.;
+        let px = (anchor.right() - pop_w).clamp(screen.left() + 8., (screen.right() - pop_w - 8.).max(screen.left() + 8.));
+        let py = if anchor.bottom() + 2. + pop_h <= screen.bottom() - 8. {
+            anchor.bottom() + 2.
+        } else {
+            (anchor.top() - 2. - pop_h).max(screen.top() + 8.)
+        };
+        let pop_r = rect(px, py, pop_w, pop_h);
+        let mut clicked_paths: Option<Vec<String>> = None;
+        egui::Area::new(egui::Id::new("mg-conflict-popup"))
+            .fixed_pos(pop_r.min)
+            .movable(false)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                let (box_r, _) = ui.allocate_exact_size(pop_r.size(), Sense::hover());
+                ui.painter().rect_filled(box_r, 0., BLACK);
+                for (k, (label, paths)) in conflict_menu_items.iter().enumerate() {
+                    let ir = rect(box_r.left() + 1., box_r.top() + 1. + k as f32 * row_h, box_r.width() - 2., row_h);
+                    let resp = hit(ui, ir, ("mg-cp-item", k));
+                    if resp.hovered() {
+                        ui.painter().rect_filled(ir, 0., LINE);
+                    }
+                    ui.painter()
+                        .with_clip_rect(ir.shrink2(vec2(6., 0.)))
+                        .display_text(
+                            pos2(ir.left() + 10., ir.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(13.),
+                            TEXT,
+                        );
+                    if resp.clicked() {
+                        clicked_paths = Some(paths.clone());
+                    }
+                }
+                border(ui, box_r, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+            });
+        if let Some(paths) = clicked_paths {
+            disable_paths = paths;
+            app.mod_graph_conflict_menu = None;
+        } else if ctx.input(|i| {
+            i.key_pressed(egui::Key::Escape)
+                || (i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !pop_r.contains(p) && !anchor.contains(p)))
+        }) {
+            app.mod_graph_conflict_menu = None;
+        }
+    }
+
+    if app.mod_graph_resolve_menu {
+        if let Some(anchor) = resolve_anchor {
+            let mut items: Vec<(&str, ConflictStrategy)> = Vec::new();
+            if has_mixed_collision {
+                items.push(("Keep Workshop, disable Local duplicates", ConflictStrategy::KeepWorkshop));
+                items.push(("Keep Local, disable Workshop duplicates", ConflictStrategy::KeepLocal));
+            }
+            items.push(("Keep earlier in load order, disable duplicates", ConflictStrategy::KeepEarlier));
+            let row_h = 32.0_f32;
+            let pop_w = 320.0_f32;
+            let pop_h = items.len() as f32 * row_h + 2.;
+            let px = anchor.left().clamp(screen.left() + 8., (screen.right() - pop_w - 8.).max(screen.left() + 8.));
+            let py = (anchor.top() - 4. - pop_h).max(screen.top() + 8.);
+            let pop_r = rect(px, py, pop_w, pop_h);
+            let mut picked: Option<ConflictStrategy> = None;
+            egui::Area::new(egui::Id::new("mg-resolve-popup"))
+                .fixed_pos(pop_r.min)
+                .movable(false)
+                .order(egui::Order::Tooltip)
+                .show(ctx, |ui| {
+                    let (box_r, _) = ui.allocate_exact_size(pop_r.size(), Sense::hover());
+                    ui.painter().rect_filled(box_r, 0., BLACK);
+                    for (k, (label, strat)) in items.iter().enumerate() {
+                        let ir = rect(box_r.left() + 1., box_r.top() + 1. + k as f32 * row_h, box_r.width() - 2., row_h);
+                        let resp = hit(ui, ir, ("mg-res-item", k));
+                        if resp.hovered() {
+                            ui.painter().rect_filled(ir, 0., LINE);
+                        }
+                        text(ui, ir.left() + 12., ir.center().y, *label, 13., TEXT);
+                        if resp.clicked() {
+                            picked = Some(*strat);
+                        }
+                    }
+                    border(ui, box_r, Color32::from_rgb(0xE0, 0xA8, 0x2E));
+                });
+            if let Some(strat) = picked {
+                resolve_strategy = Some(strat);
+                app.mod_graph_resolve_menu = false;
+            } else if ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !pop_r.contains(p) && !anchor.contains(p)))
+            }) {
+                app.mod_graph_resolve_menu = false;
+            }
+        }
+    }
 
     fn scan_inputs(mod_list: &[ModEntry]) -> Vec<crate::mod_graph::ModScanInput> {
         mod_list
@@ -2503,6 +2897,12 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
             })
             .collect()
     }
+    fn snapshot_mods(mod_list: &[ModEntry]) -> Vec<(String, bool)> {
+        mod_list
+            .iter()
+            .map(|m| (m.path.clone(), m.enabled))
+            .collect()
+    }
     fn apply_order_vec(mod_list: &mut Vec<ModEntry>, new_order: Vec<usize>) {
         let old = std::mem::take(mod_list);
         let mut slots: Vec<Option<ModEntry>> = old.into_iter().map(Some).collect();
@@ -2511,49 +2911,120 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
             .filter_map(|i| slots.get_mut(i).and_then(Option::take))
             .collect();
     }
+    fn auto_reorder_if_safe(app: &mut LauncherApp) -> usize {
+        app.recompute_mod_graph();
+        if app.mod_graph_report.load_order_count() == 0 {
+            return 0;
+        }
+        let inputs = scan_inputs(&app.mod_list);
+        let new_order =
+            crate::mod_graph::compute_reordered_indices(inputs.len(), &app.mod_graph_report);
+        if let Some((before, after)) = crate::mod_graph::is_safe_order_improvement(
+            &inputs,
+            &new_order,
+            &app.mod_graph_cache,
+        ) {
+            apply_order_vec(&mut app.mod_list, new_order);
+            app.recompute_mod_graph();
+            return before - after;
+        }
+        0
+    }
+    fn summarize_remaining(report: &crate::mod_graph::ModGraphReport) -> (String, bool) {
+        let rem_col = report.collision_count();
+        let rem_ord = report.load_order_count();
+        let rem_miss = report.missing_count();
+        if rem_col == 0 && rem_ord == 0 && rem_miss == 0 {
+            return ("All clear.".into(), false);
+        }
+        let mut parts = Vec::new();
+        if rem_col > 0 {
+            parts.push(format!("{rem_col} duplicate conflict(s)"));
+        }
+        if rem_ord > 0 {
+            parts.push(format!("{rem_ord} order issue(s)"));
+        }
+        if rem_miss > 0 {
+            parts.push(format!("{rem_miss} missing dependency(ies)"));
+        }
+        let hint = if rem_col > 0 {
+            " — use Resolve Conflicts."
+        } else {
+            "."
+        };
+        (format!("{} remain{hint}", parts.join(", ")), true)
+    }
+
+    if let Some(strat) = resolve_strategy {
+        if !app.mod_graph_scanning {
+            app.recompute_mod_graph();
+            let inputs = scan_inputs(&app.mod_list);
+            let is_ws: Vec<bool> = app.mod_list.iter().map(is_workshop_mod).collect();
+            let idxs = crate::mod_graph::compute_conflict_disables(
+                &inputs,
+                &is_ws,
+                &app.mod_graph_report,
+                strat,
+            );
+            disable_paths = idxs
+                .into_iter()
+                .filter_map(|i| app.mod_list.get(i).map(|m| m.path.clone()))
+                .collect();
+        }
+    }
+
+    if !disable_paths.is_empty() && !app.mod_graph_scanning {
+        app.mod_graph_undo = Some(snapshot_mods(&app.mod_list));
+        let mut disabled_count = 0usize;
+        for m in &mut app.mod_list {
+            if m.enabled
+                && disable_paths
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&m.path))
+            {
+                m.enabled = false;
+                disabled_count += 1;
+            }
+        }
+        let order_fixed = auto_reorder_if_safe(app);
+        app.save_session();
+        let (rem_txt, is_warn) = summarize_remaining(&app.mod_graph_report);
+        let msg = if order_fixed > 0 {
+            format!("Disabled {disabled_count} conflicting mod(s) and fixed {order_fixed} order issue(s). {rem_txt}")
+        } else {
+            format!("Disabled {disabled_count} conflicting mod(s). {rem_txt}")
+        };
+        app.mod_graph_notice = Some((msg, is_warn));
+    }
 
     if rescan && !app.mod_graph_scanning {
         app.mod_graph_cache = crate::mod_graph::ModGraphCache::default();
         app.mod_graph_report = crate::mod_graph::ModGraphReport::default();
         app.mod_graph_notice = None;
+        app.mod_graph_conflict_menu = None;
+        app.mod_graph_resolve_menu = false;
         app.trigger_mod_graph_scan();
     }
     if let Some(target_path) = enable_path {
         if !app.mod_graph_scanning {
-            if let Some(m) = app
+            if let Some(pos) = app
                 .mod_list
-                .iter_mut()
-                .find(|m| m.path.eq_ignore_ascii_case(&target_path))
+                .iter()
+                .position(|m| m.path.eq_ignore_ascii_case(&target_path))
             {
-                let display = m.display.clone();
-                m.enabled = true;
-                app.recompute_mod_graph();
-                let mut reordered = false;
-                if app.mod_graph_report.load_order_count() > 0 {
-                    let inputs = scan_inputs(&app.mod_list);
-                    let new_order = crate::mod_graph::compute_reordered_indices(
-                        inputs.len(),
-                        &app.mod_graph_report,
-                    );
-                    if crate::mod_graph::is_safe_order_improvement(
-                        &inputs,
-                        &new_order,
-                        &app.mod_graph_cache,
-                    )
-                    .is_some()
-                    {
-                        apply_order_vec(&mut app.mod_list, new_order);
-                        app.recompute_mod_graph();
-                        reordered = true;
-                    }
-                }
+                app.mod_graph_undo = Some(snapshot_mods(&app.mod_list));
+                let display = app.mod_list[pos].display.clone();
+                app.mod_list[pos].enabled = true;
+                let order_fixed = auto_reorder_if_safe(app);
+                let (rem_txt, _) = summarize_remaining(&app.mod_graph_report);
+                let is_warn = !app.mod_graph_report.issues.is_empty();
                 app.mod_graph_notice = Some((
-                    if reordered {
-                        format!("Enabled \"{display}\" and updated load order.")
+                    if order_fixed > 0 {
+                        format!("Enabled \"{display}\" and updated load order. {rem_txt}")
                     } else {
-                        format!("Enabled \"{display}\".")
+                        format!("Enabled \"{display}\". {rem_txt}")
                     },
-                    false,
+                    is_warn,
                 ));
                 app.save_session();
             }
@@ -2583,12 +3054,14 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                     &new_order,
                     &app.mod_graph_cache,
                 ) {
+                    app.mod_graph_undo = Some(snapshot_mods(&app.mod_list));
                     apply_order_vec(&mut app.mod_list, new_order);
                     app.recompute_mod_graph();
                     app.save_session();
+                    let (rem_txt, is_warn) = summarize_remaining(&app.mod_graph_report);
                     app.mod_graph_notice = Some((
-                        format!("Fixed {} load-order issue(s).", before - after),
-                        false,
+                        format!("Fixed {} load-order issue(s). {rem_txt}", before - after),
+                        is_warn,
                     ));
                 } else {
                     app.mod_graph_notice = Some((
@@ -2609,11 +3082,37 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
             &new_order,
             &app.mod_graph_cache,
         ) {
+            app.mod_graph_undo = Some(snapshot_mods(&app.mod_list));
             apply_order_vec(&mut app.mod_list, new_order);
             app.recompute_mod_graph();
             app.save_session();
             app.mod_graph_notice = Some(if after == 0 {
-                (format!("Fixed all {before} load-order issue(s)."), false)
+                let rem_col = app.mod_graph_report.collision_count();
+                let rem_miss = app.mod_graph_report.missing_count();
+                if rem_col == 0 && rem_miss == 0 {
+                    (format!("Fixed all {before} load-order issue(s). All clear."), false)
+                } else if rem_col > 0 && rem_miss > 0 {
+                    (
+                        format!(
+                            "Fixed all {before} load-order issue(s). {rem_col} duplicate conflict(s) and {rem_miss} missing dependency(ies) remain — use Resolve Conflicts."
+                        ),
+                        true,
+                    )
+                } else if rem_col > 0 {
+                    (
+                        format!(
+                            "Fixed all {before} load-order issue(s). {rem_col} duplicate conflict(s) remain — use Resolve Conflicts."
+                        ),
+                        true,
+                    )
+                } else {
+                    (
+                        format!(
+                            "Fixed all {before} load-order issue(s). {rem_miss} missing dependency(ies) remain."
+                        ),
+                        true,
+                    )
+                }
             } else {
                 (
                     format!(
@@ -2631,9 +3130,35 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
             ));
         }
     }
+    if do_undo && !app.mod_graph_scanning {
+        if let Some(snap) = app.mod_graph_undo.take() {
+            let mut pool: Vec<ModEntry> = std::mem::take(&mut app.mod_list);
+            let mut restored = Vec::with_capacity(pool.len());
+            for (path, enabled) in snap {
+                if let Some(pos) = pool.iter().position(|m| m.path.eq_ignore_ascii_case(&path)) {
+                    let mut entry = pool.remove(pos);
+                    entry.enabled = enabled;
+                    restored.push(entry);
+                }
+            }
+            restored.extend(pool);
+            app.mod_list = restored;
+            app.recompute_mod_graph();
+            app.save_session();
+            app.mod_graph_conflict_menu = None;
+            app.mod_graph_resolve_menu = false;
+            app.mod_graph_notice = Some((
+                "Restored previous mod order and selection.".into(),
+                false,
+            ));
+        }
+    }
     if close {
         app.mod_graph_open = false;
         app.mod_graph_notice = None;
+        app.mod_graph_conflict_menu = None;
+        app.mod_graph_resolve_menu = false;
+        app.mod_graph_undo = None;
     }
 }
 

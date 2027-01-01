@@ -13,6 +13,7 @@ const CASES: &[&str] = &[
     "mods",
     "mod-detail",
     "mod-actions",
+    "mod-graph",
     "mods-menu",
     "presets",
     "preset-save-as",
@@ -141,7 +142,7 @@ impl Run {
                 "dlc" => Page::Dlc,
                 "options" | "options-bottom" | "options-mods" | "config-modal" | "local-server"
                 | "play-menu" => Page::Options,
-                "mods" | "mod-detail" | "mod-actions" | "mods-menu" | "mods-list"
+                "mods" | "mod-detail" | "mod-actions" | "mod-graph" | "mods-menu" | "mods-list"
                 | "mod-expanded" | "presets" | "preset-save-as" => Page::Mods,
                 _ => Page::Servers,
             };
@@ -196,6 +197,50 @@ impl Run {
                 app.local_server_state = LocalServerState::Idle;
             } else {
                 app.local_server_open = false;
+            }
+            if name == "mod-graph" {
+                app.mod_graph_open = true;
+                app.mod_graph_scanning = false;
+                app.mod_graph_conflict_menu = None;
+                app.mod_graph_resolve_menu = false;
+                app.mod_graph_undo = None;
+                app.mod_graph_report = crate::mod_graph::ModGraphReport {
+                    issues: vec![
+                        crate::mod_graph::ModIssue::PrefixCollision {
+                            prefixes: vec!["wastelandnovehicledamagecomplete".into()],
+                            mods: vec![
+                                (0, "WastelandModsTest".into()),
+                                (1, "No Vehicle Damage Complete".into()),
+                            ],
+                        },
+                        crate::mod_graph::ModIssue::LoadOrder {
+                            mod_idx: 2,
+                            mod_name: "RaG_BaseItems".into(),
+                            addon: "rag_core".into(),
+                            dep_idx: 3,
+                            dep_name: "RaG_Core".into(),
+                        },
+                        crate::mod_graph::ModIssue::MissingDependency {
+                            mod_idx: 4,
+                            mod_name: "ExampleAddon".into(),
+                            addon: "cf_scripts".into(),
+                            provider: Some((5, "CF".into())),
+                        },
+                    ],
+                    mod_warnings: Default::default(),
+                    dep_edges: Vec::new(),
+                    dep_reqs: Vec::new(),
+                    scanned_mods: 91,
+                    scanned_pbos: 614,
+                };
+                app.mod_graph_notice = Some((
+                    "Fixed all 8 load-order issue(s). 1 duplicate conflict(s) remain — use Resolve Conflicts.".into(),
+                    true,
+                ));
+            } else {
+                app.mod_graph_open = false;
+                app.mod_graph_conflict_menu = None;
+                app.mod_graph_resolve_menu = false;
             }
             app.views.options_menu = name == "options-menu";
             app.views.play_menu = name == "play-menu";

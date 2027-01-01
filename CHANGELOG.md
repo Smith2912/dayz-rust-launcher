@@ -2,6 +2,10 @@
 
 All notable changes to **DayZ Rust Launcher** are documented here.
 
+## v1.0.6 — One-Click Duplicate Mod Conflict Resolution & Undo
+- **Per-row & bulk duplicate PBO/CfgPatches conflict resolution (`src/mod_graph.rs`, `src/gui/mods_page.rs`, `src/gui.rs`):** Added `ConflictStrategy` (`KeepWorkshop`, `KeepLocal`, `KeepEarlier`) and `compute_conflict_disables()` with per-row **`Disable…`** menus (**Disable** for pairs, **Keep only** for 3+ way conflicts), bulk **`Resolve Conflicts…`** button in the modal footer with automatic post-disable load-order sorting, and 1-click **`Undo`** across every modal fix.
+- **Clearer conflict modal & clickable `[!]` row badges (`src/gui/mods_page.rs`, `src/gui/screenshots.rs`):** Added `missing` / `order` / `duplicate conflicts` header breakdown (widened modal to `820px`), clipped row text before action buttons, surfaced explicit remaining-conflict notices after **Fix All Order**, rendered popups above the modal (`Order::Tooltip`), made mod-row `[!]` badges clickable to open Dependencies & Conflicts, and stopped the row path tooltip area from overlapping `[!]`, `Update`, or download progress bars.
+
 ## v1.0.5 — Reliable Mod Conflict Fixes, Folder Opening & UI Polish
 - **Zero-regression mod conflict & load-order fixes (`src/mod_graph.rs`, `src/gui/mods_page.rs`, `src/gui.rs`, `src/gui/steam.rs`, `src/gui/pages.rs`):** Multi-provider OR-Kahn topological sorting, transitive ancestor pulling for single-click fixes, monotonic no-new-conflict guard (`is_safe_order_improvement`), path-keyed modal actions, scan-in-progress button gating, auto-reorder on **Enable Provider**, and graph sync across presets, Workshop downloads, and unsubscribes.
 - **Mod & launcher folder opening fixed (`src/winproc.rs`, `src/gui/mods_page.rs`, `src/gui/pages.rs`, `src/gui/servers_page.rs`, `src/cleaner.rs`):** Normalized Win32 `ShellExecuteW` folder opening replacing raw `explorer.exe` (eliminates falling back to `Documents`), `.preset2` trailing-backslash/case matching, local mod row quick-open button, and disabled folder/copy actions on unresolved `steam:` placeholders.
