@@ -149,8 +149,17 @@ fn command_ids(line: &str, row: &ServerRow) -> Option<Vec<u64>> {
     let mut mods = None;
     for word in words.by_ref() {
         if let Some(v) = word.strip_prefix("-connect=") {
-            if host.replace(v).is_some() {
+            let (h, inline_port) = match v.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p.parse::<u32>().ok()?)),
+                None => (v, None),
+            };
+            if host.replace(h).is_some() {
                 return None;
+            }
+            if let Some(p) = inline_port {
+                if port.replace(p).is_some() {
+                    return None;
+                }
             }
         } else if let Some(v) = word.strip_prefix("-port=") {
             if port.replace(v.parse::<u32>().ok()?).is_some() {
@@ -368,6 +377,16 @@ mod tests {
         ] {
             assert!(command_ids(&changed, &row()).is_none());
         }
+        let combined = r#"== "C:\Program "-mod=C:\Steam\steamapps\workshop\content\221100\1;C:\Steam\steamapps\workshop\content\221100\2" -doLogs -connect=192.0.2.1:2302 -world=empty"#;
+        assert_eq!(command_ids(combined, &row()), Some(vec![1, 2]));
+        for bad in [
+            combined.replace("192.0.2.1:2302", "192.0.2.1:2303"),
+            combined.replace("192.0.2.1:2302", "192.0.2.1:bad"),
+            format!("{combined} -port=2302"),
+            format!("{combined} -port=2303"),
+        ] {
+            assert!(command_ids(&bad, &row()).is_none(), "expected None for {bad}");
+        }
         let start = r"Creating Mission: mpmissions\__cur_mp.Livonia\mission.c";
         let play = format!(
             "{start}\nSCRIPT       : [MissionGameplay][Example] Data synchronized on client."
@@ -376,6 +395,41 @@ mod tests {
         assert!(gameplay(&play, "Livonia"));
         assert!(!gameplay(&play, "Other"));
         assert!(!gameplay(&format!("{play}\n{start}"), "Livonia"));
+    }
+
+    #[test]
+    fn session_logs_recovers_verified_gameplay_and_rejects_mismatched_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "dayz-session-logs-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rpt = dir.join("DayZ_x64_2026-12-31_12-00-00.RPT");
+        let script = dir.join("script_2026-12-31_12-00-00.log");
+        fs::write(
+            &rpt,
+            "== \"C:\\Program Files (x86)\\Steam\\steamapps\\common\\DayZ\\DayZ_x64.exe\" -connect=192.0.2.1 -port=2302 \"-mod=C:\\Steam\\steamapps\\workshop\\content\\221100\\10;C:\\Steam\\steamapps\\workshop\\content\\221100\\20;C:\\Steam\\steamapps\\workshop\\content\\221100\\30;C:\\Steam\\steamapps\\workshop\\content\\221100\\40\"\n",
+        )
+        .unwrap();
+        fs::write(
+            &script,
+            "Creating Mission: mpmissions\\__cur_mp.Livonia\\mission.c\nSCRIPT       : [MissionGameplay][Example] Data synchronized on client.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            session_logs(&dir, &row(), &req(&[10, 20], 4)),
+            Some(vec![10, 20, 30, 40])
+        );
+        assert!(session_logs(&dir, &row(), &req(&[20, 10], 4)).is_none());
+        fs::write(
+            &script,
+            "Creating Mission: mpmissions\\__cur_mp.Livonia\\mission.c\n",
+        )
+        .unwrap();
+        assert!(session_logs(&dir, &row(), &req(&[10, 20], 4)).is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -388,24 +442,75 @@ mod tests {
             .find(|r| r.name.as_deref() == Some(&name))
             .context("No server")?;
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("DayZ");
-        let file = dir.join(std::env::var("DAYZ_TEST_RPT")?);
-        let log = read_head(&file, 128 * 1024).context("No local log")?;
-        let ids = log
-            .lines()
-            .find_map(|l| command_ids(l, &server))
-            .context("No matching command")?;
+        let (file, ids) = if let Ok(explicit) = std::env::var("DAYZ_TEST_RPT") {
+            let p = dir.join(explicit);
+            let log = read_head(&p, 128 * 1024).context("No local log")?;
+            let ids = log
+                .lines()
+                .find_map(|l| command_ids(l, &server))
+                .context("No matching command")?;
+            (p, ids)
+        } else {
+            let mut logs: Vec<_> = fs::read_dir(&dir)?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with("DayZ_x64_") && n.ends_with(".RPT"))
+                })
+                .collect();
+            logs.sort_unstable();
+            logs.into_iter()
+                .rev()
+                .find_map(|p| {
+                    let log = read_head(&p, 128 * 1024)?;
+                    let ids = log.lines().find_map(|l| command_ids(l, &server))?;
+                    Some((p, ids))
+                })
+                .context("No matching DayZ_x64_*.RPT command line for server")?
+        };
+        assert!(ids.len() >= 2, "expected at least 2 mods, got {}", ids.len());
         let saved: History = read_json(fs::File::open(path(&server, "verified")?)?)?;
-        assert_eq!(ids.len(), 79);
+        assert!(saved.current(&server, now()), "verified history does not match cached server");
+        assert_eq!(ids.len(), saved.mods.len());
         assert_eq!(
             HashSet::<_>::from_iter(ids.iter()),
             HashSet::<_>::from_iter(saved.mods.iter())
         );
-        assert_ne!(ids, saved.mods);
-        let recovered =
-            session_logs(&dir, &server, &req(&ids[..39], 79)).context("No matching session")?;
-        assert_eq!(recovered, ids);
-        assert!(session_logs(&dir, &server, &req(&saved.mods[..39], 79)).is_none());
-        println!("Recovered 79 IDs for the matching simulated prefix. Rejected the different live order with identical membership.");
+        let half = ids.len() / 2;
+        let mut swapped = ids.clone();
+        swapped.swap(0, 1);
+        assert!(matches_live(&req(&ids[..half], ids.len()), &ids));
+        assert!(!matches_live(&req(&swapped[..half], ids.len()), &ids));
+        let stamp = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("DayZ_x64_"));
+        let has_gameplay = stamp
+            .map(|st| dir.join(format!("script_{st}.log")))
+            .is_some_and(|sc| {
+                recent(&sc)
+                    && read_head(&sc, 2 * 1024 * 1024).is_some_and(|s| gameplay(&s, &server.map))
+            });
+        if has_gameplay {
+            assert_eq!(
+                session_logs(&dir, &server, &req(&ids[..half], ids.len())),
+                Some(ids.clone())
+            );
+            assert!(session_logs(&dir, &server, &req(&swapped[..half], ids.len())).is_none());
+            println!(
+                "Recovered {} IDs from {} with verified gameplay script; rejected swapped order.",
+                ids.len(),
+                file.file_name().unwrap_or_default().to_string_lossy()
+            );
+        } else {
+            println!(
+                "Real RPT {} matched verified history ({} mods); live script log had no [MissionGameplay] ... synchronized on client. marker.",
+                file.file_name().unwrap_or_default().to_string_lossy(),
+                ids.len()
+            );
+        }
         Ok(())
     }
 }

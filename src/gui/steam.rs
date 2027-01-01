@@ -585,6 +585,7 @@ impl LauncherApp {
         }
         if remove {
             self.mod_list.retain(|m| m.steam_id != Some(id));
+            self.recompute_mod_graph();
             self.push_log(format!("Unsubscribed from {id}."));
         } else if let Err(e) = self.steam.download(id) {
             self.fail(e);

@@ -1023,4 +1023,34 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    #[ignore = "hits live GitHub Releases API"]
+    fn live_github_release_check() {
+        match check_latest("1.0.3") {
+            UpdateCheck::Available { latest, url, assets, .. } => {
+                assert!(is_valid_release_url(&url), "invalid release url: {url}");
+                let setup = assets.setup_url.as_deref().expect("setup_url");
+                let portable = assets.portable_url.as_deref().expect("portable_url");
+                let checksums = assets.checksums_url.as_deref().expect("checksums_url");
+                for asset_url in [setup, portable, checksums] {
+                    assert!(
+                        asset_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+                            && is_valid_asset_url(asset_url),
+                        "invalid asset url: {asset_url}"
+                    );
+                }
+                println!("update available: {latest} ({url})");
+            }
+            other => panic!("expected UpdateCheck::Available for 1.0.3, got {other:?}"),
+        }
+        let cur = env!("CARGO_PKG_VERSION");
+        match check_latest(cur) {
+            UpdateCheck::UpToDate { current, latest } => {
+                assert_eq!(current, cur);
+                println!("current {cur} is up to date (latest {latest})");
+            }
+            other => panic!("expected UpdateCheck::UpToDate for {cur}, got {other:?}"),
+        }
+    }
 }

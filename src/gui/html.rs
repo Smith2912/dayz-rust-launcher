@@ -7,7 +7,7 @@
 
 use eframe::egui;
 
-use crate::gui::{accent, TEXT};
+use crate::gui::{accent_link, TEXT};
 
 /// Inline formatting inherited down the tree.
 #[derive(Clone, Default)]
@@ -375,7 +375,11 @@ fn extract_attr(tag: &str, name: &str) -> Option<String> {
 // ---------------------------------------------------------------- rendering
 
 fn open_url(url: &str) {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if (!url.starts_with("https://") && !url.starts_with("http://"))
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return;
     }
     let _ = std::process::Command::new("rundll32")
@@ -386,7 +390,7 @@ fn open_url(url: &str) {
 fn format_for(style: &Style, base_size: f32) -> egui::text::TextFormat {
     let size = style.size.unwrap_or(base_size);
     let color = style.color.unwrap_or(if style.link.is_some() {
-        accent()
+        accent_link()
     } else if style.bold {
         egui::Color32::from_rgb(235, 235, 235)
     } else {
@@ -402,7 +406,7 @@ fn format_for(style: &Style, base_size: f32) -> egui::text::TextFormat {
         color,
         italics: style.italic,
         underline: if style.link.is_some() {
-            egui::Stroke::new(1.0_f32, accent())
+            egui::Stroke::new(1.0_f32, accent_link())
         } else {
             egui::Stroke::NONE
         },
@@ -507,7 +511,7 @@ fn display_paragraph(
             }
             let style = &spans[*idx].style;
             let color = style.color.unwrap_or(if style.link.is_some() {
-                accent()
+                accent_link()
             } else {
                 egui::Color32::from_gray(204)
             });

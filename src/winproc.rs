@@ -1,6 +1,7 @@
 //! Direct Win32 process enumeration, elevation checks, command-line lookup,
 //! working-set query, and wait-on-exit primitives. Replaces `sysinfo`.
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0},
     System::{
@@ -47,6 +48,94 @@ extern "system" {
 }
 
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+/// Normalizes Windows directory separators, strips verbatim `\\?\` prefixes,
+/// and trims trailing backslashes except for drive or UNC share roots.
+pub fn normalize_windows_dir_path(raw: &Path) -> PathBuf {
+    let mut s = raw.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_owned();
+    }
+    let is_unc = s.starts_with(r"\\");
+    while s.ends_with('\\') {
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        if is_unc {
+            let body = &s[2..];
+            let non_empty_parts = body.split('\\').filter(|part| !part.is_empty()).count();
+            if non_empty_parts <= 2 {
+                break;
+            }
+        }
+        s.pop();
+    }
+    PathBuf::from(s)
+}
+
+/// Verifies `raw` is an existing directory and resolves junctions / `subst`
+/// drives to a clean, non-verbatim Windows path suitable for Explorer.
+pub fn resolve_openable_dir(raw: &Path) -> Result<PathBuf, String> {
+    let candidate = normalize_windows_dir_path(raw);
+    if !candidate.is_dir() {
+        return Err(format!("Folder does not exist: {}", candidate.display()));
+    }
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        let cleaned = normalize_windows_dir_path(&canon);
+        if cleaned.is_dir() {
+            return Ok(cleaned);
+        }
+    }
+    Ok(candidate)
+}
+
+/// Opens a verified directory directly via `ShellExecuteW("open")` so Explorer
+/// never misparses `/`, `,`, trailing `\`, junctions, or `subst` drives into `Documents`.
+pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let target = resolve_openable_dir(dir)?;
+    let verb: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc <= 32 {
+        return Err(format!(
+            "Unable to open folder \"{}\" (ShellExecute error {rc})",
+            target.display()
+        ));
+    }
+    Ok(())
+}
 
 fn utf16_name_eq_ascii_ignore_case(raw: &[u16], target: &str) -> bool {
     let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
@@ -242,5 +331,49 @@ mod tests {
     fn cmdline_reads_current_process() {
         let cmd = process_cmdline_lower(std::process::id()).unwrap();
         assert!(!cmd.is_empty());
+    }
+
+    #[test]
+    fn normalize_windows_dir_path_handles_slashes_verbatim_and_trailing_backslash() {
+        assert_eq!(
+            normalize_windows_dir_path(Path::new("workshop/content/221100")),
+            PathBuf::from(r"workshop\content\221100")
+        );
+        assert_eq!(
+            normalize_windows_dir_path(Path::new(r"\\?\C:\foo\bar\")),
+            PathBuf::from(r"C:\foo\bar")
+        );
+        assert_eq!(
+            normalize_windows_dir_path(Path::new(r"\\?\UNC\srv\share\dir\")),
+            PathBuf::from(r"\\srv\share\dir")
+        );
+        assert_eq!(
+            normalize_windows_dir_path(Path::new(r"C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            normalize_windows_dir_path(Path::new(r"P:\!Mods\@Test\")),
+            PathBuf::from(r"P:\!Mods\@Test")
+        );
+        assert_eq!(
+            normalize_windows_dir_path(Path::new(r"\\?\UNC\srv\share\")),
+            PathBuf::from(r"\\srv\share\")
+        );
+    }
+
+    #[test]
+    fn resolve_openable_dir_accepts_existing_and_rejects_missing_dir() {
+        let root = std::env::temp_dir().join(format!("dayz-open-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let child = root.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        let messy = PathBuf::from(format!("{}/", child.to_string_lossy().replace('\\', "/")));
+        let resolved = resolve_openable_dir(&messy).unwrap();
+        let s = resolved.to_string_lossy();
+        assert!(!s.contains('/'), "unexpected forward slash in {s}");
+        assert!(!s.starts_with(r"\\?\"), "unexpected verbatim prefix in {s}");
+        assert!(resolved.is_dir());
+        assert!(resolve_openable_dir(&root.join("does-not-exist")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

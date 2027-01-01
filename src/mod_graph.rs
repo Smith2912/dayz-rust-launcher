@@ -45,6 +45,12 @@ pub struct ModGraphCache {
     entries: FxHashMap<String, ModScanInfo>,
 }
 
+impl ModGraphCache {
+    pub fn contains_path(&self, path: &str) -> bool {
+        self.entries.contains_key(&path.to_ascii_lowercase())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModIssue {
     MissingDependency {
@@ -76,6 +82,8 @@ pub struct ModGraphReport {
     pub mod_warnings: FxHashMap<usize, Vec<String>>,
     /// All enabled `(dependency_idx, dependent_idx)` edges, including already-satisfied ones.
     pub dep_edges: Vec<(usize, usize)>,
+    /// All enabled `(candidate_provider_indices, dependent_idx)` disjunctive requirements.
+    pub dep_reqs: Vec<(Vec<usize>, usize)>,
     pub scanned_mods: usize,
     pub scanned_pbos: usize,
 }
@@ -1108,7 +1116,7 @@ fn is_vanilla_addon(addon: &str) -> bool {
 
 pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
     let mut all_providers: FxHashMap<String, (usize, String)> = FxHashMap::default();
-    let mut loaded_providers: FxHashMap<String, (usize, String)> = FxHashMap::default();
+    let mut loaded_providers: FxHashMap<String, Vec<(usize, String)>> = FxHashMap::default();
     let mut prefix_order: Vec<String> = Vec::new();
     let mut prefix_claimants: FxHashMap<String, Vec<(usize, String)>> = FxHashMap::default();
     let mut patch_order: Vec<String> = Vec::new();
@@ -1129,9 +1137,10 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
         for pbo in &info.pbos {
             for patch in &pbo.patches {
                 if m.enabled {
-                    loaded_providers
-                        .entry(patch.clone())
-                        .or_insert_with(|| (idx, m.display.clone()));
+                    let list = loaded_providers.entry(patch.clone()).or_default();
+                    if !matches!(list.last(), Some((last_idx, _)) if *last_idx == idx) {
+                        list.push((idx, m.display.clone()));
+                    }
                     all_providers
                         .entry(patch.clone())
                         .or_insert_with(|| (idx, m.display.clone()));
@@ -1304,6 +1313,8 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
     let mut reported_order: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut seen_dep_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut dep_edges: Vec<(usize, usize)> = Vec::new();
+    let mut seen_dep_reqs: FxHashSet<(Vec<usize>, usize)> = FxHashSet::default();
+    let mut dep_reqs: Vec<(Vec<usize>, usize)> = Vec::new();
     for (idx, m) in mods.iter().enumerate() {
         if !m.enabled {
             continue;
@@ -1323,7 +1334,18 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
                     continue;
                 }
                 match loaded_providers.get(addon) {
-                    Some((dep_idx, dep_name)) => {
+                    Some(providers) => {
+                        let prov_indices: Vec<usize> = providers
+                            .iter()
+                            .map(|(i, _)| *i)
+                            .filter(|&i| i != idx)
+                            .collect();
+                        if !prov_indices.is_empty()
+                            && seen_dep_reqs.insert((prov_indices.clone(), idx))
+                        {
+                            dep_reqs.push((prov_indices, idx));
+                        }
+                        let (dep_idx, dep_name) = &providers[0];
                         if *dep_idx != idx && seen_dep_edges.insert((*dep_idx, idx)) {
                             dep_edges.push((*dep_idx, idx));
                         }
@@ -1367,6 +1389,7 @@ pub fn analyze(mods: &[ModScanInput], cache: &ModGraphCache) -> ModGraphReport {
         issues,
         mod_warnings,
         dep_edges,
+        dep_reqs,
         scanned_mods,
         scanned_pbos,
     }
@@ -1386,66 +1409,136 @@ fn reach_unvisited(start: usize, graph: &[Vec<usize>], visited: &[bool]) -> FxHa
     seen
 }
 
-/// Computes a new order for mod indices using stable Kahn topological sorting over the full
-/// enabled dependency graph, resolving multi-hop chains in one pass while preserving existing
-/// order for unrelated mods and emitting source SCCs cleanly on cycles.
-pub fn compute_reordered_indices(total_len: usize, report: &ModGraphReport) -> Vec<usize> {
-    use std::{cmp::Reverse, collections::BinaryHeap};
-
-    let identity: Vec<usize> = (0..total_len).collect();
-    if report.load_order_count() == 0 {
-        return identity;
-    }
-
-    let mut seen_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_len];
-    let mut radj: Vec<Vec<usize>> = vec![Vec::new(); total_len];
-    let mut in_degree: Vec<usize> = vec![0; total_len];
-    for (dep, user) in report.dep_edges.iter().copied().chain(
-        report.issues.iter().filter_map(|i| match i {
-            ModIssue::LoadOrder {
-                mod_idx, dep_idx, ..
-            } => Some((*dep_idx, *mod_idx)),
-            _ => None,
-        }),
-    ) {
-        if dep < total_len && user < total_len && dep != user && seen_edges.insert((dep, user)) {
-            adj[dep].push(user);
-            radj[user].push(dep);
-            in_degree[user] += 1;
+fn effective_dep_reqs(total_len: usize, report: &ModGraphReport) -> Vec<(Vec<usize>, usize)> {
+    let mut seen: FxHashSet<(Vec<usize>, usize)> = FxHashSet::default();
+    let mut reqs = Vec::new();
+    if !report.dep_reqs.is_empty() {
+        for (providers, user) in &report.dep_reqs {
+            if *user >= total_len {
+                continue;
+            }
+            let mut clean: Vec<usize> = providers
+                .iter()
+                .copied()
+                .filter(|&p| p < total_len && p != *user)
+                .collect();
+            clean.sort_unstable();
+            clean.dedup();
+            if !clean.is_empty() && seen.insert((clean.clone(), *user)) {
+                reqs.push((clean, *user));
+            }
+        }
+    } else {
+        for (dep, user) in report.dep_edges.iter().copied().chain(
+            report.issues.iter().filter_map(|i| match i {
+                ModIssue::LoadOrder {
+                    mod_idx, dep_idx, ..
+                } => Some((*dep_idx, *mod_idx)),
+                _ => None,
+            }),
+        ) {
+            if dep < total_len && user < total_len && dep != user {
+                let single = vec![dep];
+                if seen.insert((single.clone(), user)) {
+                    reqs.push((single, user));
+                }
+            }
         }
     }
-    if seen_edges.is_empty() {
-        return identity;
+    reqs
+}
+
+fn or_kahn_order(
+    total_len: usize,
+    nodes: &[usize],
+    all_reqs: &[(Vec<usize>, usize)],
+    pre_satisfied_before: Option<usize>,
+) -> Vec<usize> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    let mut in_scope = vec![false; total_len];
+    for &u in nodes {
+        in_scope[u] = true;
     }
 
-    let mut ready: BinaryHeap<Reverse<usize>> = in_degree
+    let mut scoped_reqs: Vec<(Vec<usize>, usize)> = Vec::new();
+    let mut remaining_reqs = vec![0usize; total_len];
+    let mut provider_to_reqs: Vec<Vec<usize>> = vec![Vec::new(); total_len];
+    for (providers, user) in all_reqs {
+        if !in_scope[*user] {
+            continue;
+        }
+        if let Some(cutoff) = pre_satisfied_before {
+            if providers.iter().any(|&p| p < cutoff) {
+                continue;
+            }
+        }
+        let scoped_providers: Vec<usize> = providers
+            .iter()
+            .copied()
+            .filter(|&p| in_scope[p] && p != *user)
+            .collect();
+        if scoped_providers.is_empty() {
+            continue;
+        }
+        let rid = scoped_reqs.len();
+        for &p in &scoped_providers {
+            provider_to_reqs[p].push(rid);
+        }
+        remaining_reqs[*user] += 1;
+        scoped_reqs.push((scoped_providers, *user));
+    }
+
+    let mut satisfied = vec![false; scoped_reqs.len()];
+    let mut ready: BinaryHeap<Reverse<usize>> = nodes
         .iter()
-        .enumerate()
-        .filter_map(|(i, &deg)| (deg == 0).then_some(Reverse(i)))
+        .copied()
+        .filter(|&u| remaining_reqs[u] == 0)
+        .map(Reverse)
         .collect();
     let mut visited = vec![false; total_len];
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = Vec::with_capacity(nodes.len());
 
-    while out.len() < total_len {
+    let unlock = |u: usize,
+                  satisfied: &mut [bool],
+                  remaining_reqs: &mut [usize],
+                  visited: &[bool],
+                  ready: &mut BinaryHeap<Reverse<usize>>| {
+        for &rid in &provider_to_reqs[u] {
+            if !satisfied[rid] {
+                satisfied[rid] = true;
+                let user = scoped_reqs[rid].1;
+                remaining_reqs[user] = remaining_reqs[user].saturating_sub(1);
+                if remaining_reqs[user] == 0 && !visited[user] {
+                    ready.push(Reverse(user));
+                }
+            }
+        }
+    };
+
+    while out.len() < nodes.len() {
         if let Some(Reverse(u)) = ready.pop() {
             if visited[u] {
                 continue;
             }
             visited[u] = true;
             out.push(u);
-            for &v in &adj[u] {
-                if !visited[v] {
-                    in_degree[v] = in_degree[v].saturating_sub(1);
-                    if in_degree[v] == 0 {
-                        ready.push(Reverse(v));
-                    }
+            unlock(u, &mut satisfied, &mut remaining_reqs, &visited, &mut ready);
+        } else {
+            // Genuine cycle: build residual edges from the earliest unvisited provider
+            // of each unsatisfied requirement and emit a source SCC in index order.
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_len];
+            let mut radj: Vec<Vec<usize>> = vec![Vec::new(); total_len];
+            for (rid, (providers, user)) in scoped_reqs.iter().enumerate() {
+                if satisfied[rid] || visited[*user] {
+                    continue;
+                }
+                if let Some(&p) = providers.iter().filter(|&&p| !visited[p]).min() {
+                    adj[p].push(*user);
+                    radj[*user].push(p);
                 }
             }
-        } else {
-            // Genuine cycle: locate a source SCC (no unvisited ancestors outside itself)
-            // so downstream dependents always wait until the whole cycle is emitted.
-            let Some(mut cand) = visited.iter().position(|&v| !v) else {
+            let Some(mut cand) = nodes.iter().copied().find(|&u| !visited[u]) else {
                 break;
             };
             let scc: Vec<usize> = loop {
@@ -1464,18 +1557,133 @@ pub fn compute_reordered_indices(total_len: usize, report: &ModGraphReport) -> V
                 out.push(u);
             }
             for &u in &scc {
-                for &v in &adj[u] {
-                    if !visited[v] {
-                        in_degree[v] = in_degree[v].saturating_sub(1);
-                        if in_degree[v] == 0 {
-                            ready.push(Reverse(v));
-                        }
-                    }
-                }
+                unlock(u, &mut satisfied, &mut remaining_reqs, &visited, &mut ready);
             }
         }
     }
     out
+}
+
+/// Computes a new order for mod indices using stable disjunctive OR-Kahn topological sorting
+/// over all enabled requirements, breaking false multi-provider cycles, preserving existing
+/// order for unrelated mods, and emitting source SCCs cleanly on genuine cycles.
+pub fn compute_reordered_indices(total_len: usize, report: &ModGraphReport) -> Vec<usize> {
+    let identity: Vec<usize> = (0..total_len).collect();
+    if report.load_order_count() == 0 {
+        return identity;
+    }
+    let reqs = effective_dep_reqs(total_len, report);
+    if reqs.is_empty() {
+        return identity;
+    }
+    or_kahn_order(total_len, &identity, &reqs, None)
+}
+
+/// Computes a single load-order fix moving `dep_idx` together with any transitive unsatisfied
+/// dependencies ahead of `user_idx`, ordered internally with OR-Kahn. Returns the identity
+/// order when `user_idx` is a hard ancestor of `dep_idx` (circular dependency).
+pub fn compute_single_order_fix(
+    total_len: usize,
+    report: &ModGraphReport,
+    dep_idx: usize,
+    user_idx: usize,
+) -> Vec<usize> {
+    let identity: Vec<usize> = (0..total_len).collect();
+    if dep_idx >= total_len || user_idx >= total_len || dep_idx <= user_idx {
+        return identity;
+    }
+    let reqs = effective_dep_reqs(total_len, report);
+    if reqs.is_empty() {
+        return identity;
+    }
+    let mut reqs_by_user: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (rid, (_, user)) in reqs.iter().enumerate() {
+        reqs_by_user.entry(*user).or_default().push(rid);
+    }
+
+    let mut in_s = vec![false; total_len];
+    in_s[dep_idx] = true;
+    let mut stack = vec![dep_idx];
+    while let Some(v) = stack.pop() {
+        let Some(rids) = reqs_by_user.get(&v) else {
+            continue;
+        };
+        for &rid in rids {
+            let providers = &reqs[rid].0;
+            if providers.iter().any(|&p| p < user_idx || in_s[p]) {
+                continue;
+            }
+            let Some(&next_dep) = providers.iter().find(|&&p| p != user_idx) else {
+                // `user_idx` is the only provider for a required ancestor -> genuine cycle.
+                return identity;
+            };
+            in_s[next_dep] = true;
+            stack.push(next_dep);
+        }
+    }
+
+    let s_nodes: Vec<usize> = (0..total_len).filter(|&i| in_s[i]).collect();
+    let ordered_s = or_kahn_order(total_len, &s_nodes, &reqs, Some(user_idx));
+    let mut out = Vec::with_capacity(total_len);
+    out.extend(0..user_idx);
+    out.extend(ordered_s);
+    out.extend((user_idx..total_len).filter(|&i| !in_s[i]));
+    out
+}
+
+/// Verifies that `new_order` is a valid permutation that strictly lowers the number of
+/// `LoadOrder` conflicts without introducing any brand-new `(mod_path, dep_path)` conflict.
+pub fn is_safe_order_improvement(
+    mods: &[ModScanInput],
+    new_order: &[usize],
+    cache: &ModGraphCache,
+) -> Option<(usize, usize)> {
+    if new_order.len() != mods.len() {
+        return None;
+    }
+    let mut seen = vec![false; mods.len()];
+    for &idx in new_order {
+        if idx >= mods.len() || seen[idx] {
+            return None;
+        }
+        seen[idx] = true;
+    }
+    let before = analyze(mods, cache);
+    let before_count = before.load_order_count();
+    let before_pairs: FxHashSet<(String, String)> = before
+        .issues
+        .iter()
+        .filter_map(|i| match i {
+            ModIssue::LoadOrder {
+                mod_idx, dep_idx, ..
+            } => Some((
+                mods[*mod_idx].path.to_ascii_lowercase(),
+                mods[*dep_idx].path.to_ascii_lowercase(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let reordered: Vec<ModScanInput> = new_order.iter().map(|&i| mods[i].clone()).collect();
+    let after = analyze(&reordered, cache);
+    let after_count = after.load_order_count();
+    if after_count >= before_count {
+        return None;
+    }
+    for issue in &after.issues {
+        if let ModIssue::LoadOrder {
+            mod_idx, dep_idx, ..
+        } = issue
+        {
+            let pair = (
+                reordered[*mod_idx].path.to_ascii_lowercase(),
+                reordered[*dep_idx].path.to_ascii_lowercase(),
+            );
+            if !before_pairs.contains(&pair) {
+                return None;
+            }
+        }
+    }
+    Some((before_count, after_count))
 }
 
 #[cfg(test)]
@@ -1920,6 +2128,286 @@ class CfgPatches {
     }
 
     #[test]
+    fn single_order_fix_pulls_transitive_dependencies_without_creating_new_conflicts() {
+        let mut cache = ModGraphCache::default();
+        let inputs = vec![
+            ModScanInput {
+                path: "c".into(),
+                display: "ModC".into(),
+                enabled: true,
+            },
+            ModScanInput {
+                path: "a".into(),
+                display: "ModA".into(),
+                enabled: true,
+            },
+            ModScanInput {
+                path: "b".into(),
+                display: "ModB".into(),
+                enabled: true,
+            },
+        ];
+        cache.entries.insert(
+            "a".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pa".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        cache.entries.insert(
+            "b".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pb".into()],
+                    required_addons: vec!["pa".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        cache.entries.insert(
+            "c".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pc".into()],
+                    required_addons: vec!["pb".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let report = analyze(&inputs, &cache);
+        assert_eq!(report.load_order_count(), 1);
+        let new_order = compute_single_order_fix(inputs.len(), &report, 2, 0);
+        assert_eq!(
+            is_safe_order_improvement(&inputs, &new_order, &cache),
+            Some((1, 0))
+        );
+        let reordered: Vec<ModScanInput> = new_order.into_iter().map(|i| inputs[i].clone()).collect();
+        let after = analyze(&reordered, &cache);
+        assert_eq!(after.load_order_count(), 0);
+        let pos = |n: &str| reordered.iter().position(|m| m.display == n).unwrap();
+        assert!(pos("ModA") < pos("ModB"));
+        assert!(pos("ModB") < pos("ModC"));
+    }
+
+    #[test]
+    fn single_order_fix_refuses_cycle_without_new_conflicts() {
+        let mut cache = ModGraphCache::default();
+        let inputs = vec![
+            ModScanInput {
+                path: "a".into(),
+                display: "ModA".into(),
+                enabled: true,
+            },
+            ModScanInput {
+                path: "b".into(),
+                display: "ModB".into(),
+                enabled: true,
+            },
+        ];
+        cache.entries.insert(
+            "a".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pa".into()],
+                    required_addons: vec!["pb".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        cache.entries.insert(
+            "b".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pb".into()],
+                    required_addons: vec!["pa".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let report = analyze(&inputs, &cache);
+        assert_eq!(report.load_order_count(), 1);
+        let new_order = compute_single_order_fix(inputs.len(), &report, 1, 0);
+        assert_eq!(new_order, vec![0, 1]);
+        assert_eq!(is_safe_order_improvement(&inputs, &new_order, &cache), None);
+    }
+
+    #[test]
+    fn multi_provider_or_kahn_breaks_false_cycle_to_zero() {
+        let mut cache = ModGraphCache::default();
+        let inputs = vec![
+            ModScanInput {
+                path: "p1".into(),
+                display: "P1".into(),
+                enabled: true,
+            },
+            ModScanInput {
+                path: "u".into(),
+                display: "User".into(),
+                enabled: true,
+            },
+            ModScanInput {
+                path: "p2".into(),
+                display: "P2".into(),
+                enabled: true,
+            },
+        ];
+        cache.entries.insert(
+            "p1".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pa".into()],
+                    required_addons: vec!["pz".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        cache.entries.insert(
+            "u".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pz".into()],
+                    required_addons: vec!["pa".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        cache.entries.insert(
+            "p2".into(),
+            ModScanInfo {
+                pbos: vec![PboMeta {
+                    patches: vec!["pa".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let report = analyze(&inputs, &cache);
+        assert_eq!(report.load_order_count(), 1);
+        let new_order = compute_reordered_indices(inputs.len(), &report);
+        assert_eq!(new_order, vec![2, 1, 0]);
+        assert_eq!(
+            is_safe_order_improvement(&inputs, &new_order, &cache),
+            Some((1, 0))
+        );
+    }
+
+    #[test]
+    fn fix_all_and_single_fix_never_introduce_new_order_conflicts_fuzz() {
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let check_no_new_conflicts =
+            |inputs: &[ModScanInput], new_order: &[usize], cache: &ModGraphCache| {
+                let Some((before_n, after_n)) =
+                    is_safe_order_improvement(inputs, new_order, cache)
+                else {
+                    return;
+                };
+                assert!(after_n < before_n);
+                let before = analyze(inputs, cache);
+                let before_pairs: FxHashSet<(String, String)> = before
+                    .issues
+                    .iter()
+                    .filter_map(|i| match i {
+                        ModIssue::LoadOrder {
+                            mod_idx, dep_idx, ..
+                        } => Some((inputs[*mod_idx].path.clone(), inputs[*dep_idx].path.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let reordered: Vec<ModScanInput> =
+                    new_order.iter().map(|&i| inputs[i].clone()).collect();
+                let after = analyze(&reordered, cache);
+                assert_eq!(after.load_order_count(), after_n);
+                for issue in &after.issues {
+                    if let ModIssue::LoadOrder {
+                        mod_idx, dep_idx, ..
+                    } = issue
+                    {
+                        let pair = (
+                            reordered[*mod_idx].path.clone(),
+                            reordered[*dep_idx].path.clone(),
+                        );
+                        assert!(
+                            before_pairs.contains(&pair),
+                            "introduced new conflict {pair:?} (before={before_pairs:?})"
+                        );
+                    }
+                }
+            };
+
+        for trial in 0..250usize {
+            let n = 4 + (next_u64() as usize % 9);
+            let pool = 3 + (next_u64() as usize % 7);
+            let mut cache = ModGraphCache::default();
+            let mut inputs = Vec::with_capacity(n);
+            for i in 0..n {
+                let path = format!("m_{trial}_{i}");
+                let mut patches = Vec::new();
+                let mut reqs = Vec::new();
+                let pc = next_u64() as usize % 3;
+                for _ in 0..pc {
+                    patches.push(format!("p{}", next_u64() as usize % pool));
+                }
+                let rc = next_u64() as usize % 4;
+                for _ in 0..rc {
+                    reqs.push(format!("p{}", next_u64() as usize % pool));
+                }
+                patches.sort_unstable();
+                patches.dedup();
+                reqs.sort_unstable();
+                reqs.dedup();
+                cache.entries.insert(
+                    path.clone(),
+                    ModScanInfo {
+                        pbos: vec![PboMeta {
+                            patches,
+                            required_addons: reqs,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                inputs.push(ModScanInput {
+                    path,
+                    display: format!("Mod{i}"),
+                    enabled: (next_u64() % 10) < 8,
+                });
+            }
+            let report = analyze(&inputs, &cache);
+            if report.load_order_count() == 0 {
+                continue;
+            }
+            let all_order = compute_reordered_indices(inputs.len(), &report);
+            check_no_new_conflicts(&inputs, &all_order, &cache);
+            for issue in &report.issues {
+                if let ModIssue::LoadOrder {
+                    mod_idx, dep_idx, ..
+                } = issue
+                {
+                    let one_order =
+                        compute_single_order_fix(inputs.len(), &report, *dep_idx, *mod_idx);
+                    check_no_new_conflicts(&inputs, &one_order, &cache);
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "Read-only scan of locally installed DayZ Workshop mods"]
     fn real_installed_mods_graph_check() {
         let game = crate::locator::GamePaths::locate().unwrap().game_dir;
@@ -2089,5 +2577,62 @@ class CfgPatches {
                 println!("  REMAINING: {i:?}");
             }
         }
+        assert_eq!(after.load_order_count(), 0);
+
+        let verify_order = |label: &str, list: &[ModScanInput]| {
+            let rep = analyze(list, &cache);
+            let before_pairs: FxHashSet<(String, String)> = rep
+                .issues
+                .iter()
+                .filter_map(|i| match i {
+                    ModIssue::LoadOrder {
+                        mod_idx, dep_idx, ..
+                    } => Some((list[*mod_idx].path.clone(), list[*dep_idx].path.clone())),
+                    _ => None,
+                })
+                .collect();
+            if rep.load_order_count() > 0 {
+                let all_fix = compute_reordered_indices(list.len(), &rep);
+                let res = is_safe_order_improvement(list, &all_fix, &cache)
+                    .expect("Fix All must strictly improve real mods");
+                assert_eq!(res.1, 0, "{label} Fix All left conflicts: {res:?}");
+                for issue in &rep.issues {
+                    if let ModIssue::LoadOrder {
+                        mod_idx, dep_idx, ..
+                    } = issue
+                    {
+                        let one = compute_single_order_fix(list.len(), &rep, *dep_idx, *mod_idx);
+                        let (b, a) = is_safe_order_improvement(list, &one, &cache)
+                            .expect("Single Fix must safely improve real mods");
+                        assert!(a < b, "{label} single fix failed to improve");
+                        let one_list: Vec<ModScanInput> =
+                            one.into_iter().map(|i| list[i].clone()).collect();
+                        let one_after = analyze(&one_list, &cache);
+                        for ai in &one_after.issues {
+                            if let ModIssue::LoadOrder {
+                                mod_idx: am,
+                                dep_idx: ad,
+                                ..
+                            } = ai
+                            {
+                                let pair = (one_list[*am].path.clone(), one_list[*ad].path.clone());
+                                assert!(
+                                    before_pairs.contains(&pair),
+                                    "{label} single fix introduced new conflict: {pair:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{label}: before={}, Fix All -> 0, all single fixes -> 0 new conflicts", rep.load_order_count());
+        };
+        verify_order("AUDIT_ORDER", &inputs);
+        let mut alpha = inputs.clone();
+        alpha.sort_by_key(|m| m.display.to_ascii_lowercase());
+        verify_order("ALPHABETICAL", &alpha);
+        let mut rev = alpha.clone();
+        rev.reverse();
+        verify_order("REVERSE", &rev);
     }
 }

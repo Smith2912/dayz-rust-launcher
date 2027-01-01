@@ -484,7 +484,9 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
             return;
         }
         if let Some(dir) = open_dir {
-            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            if let Err(e) = crate::winproc::open_folder_in_explorer(&dir) {
+                app.fail(e);
+            }
         }
         if let Some(id) = repair_id {
             match app.steam.download(id) {
@@ -884,6 +886,11 @@ fn local_server_modal(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) 
     if open_mod_graph {
         app.local_server_open = false;
         app.page = Page::Mods;
+        app.mod_graph_notice = None;
+        app.recompute_mod_graph();
+        if !app.offline() {
+            app.trigger_mod_graph_scan();
+        }
         app.mod_graph_open = true;
     }
     if start {
@@ -901,8 +908,12 @@ fn local_server_modal(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) 
     }
     if open_sandbox {
         if let Some(dir) = crate::local_server::sandbox_root() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                .map_err(|e| e.to_string())
+                .and_then(|_| crate::winproc::open_folder_in_explorer(&dir))
+            {
+                app.fail(e);
+            }
         }
     }
     if reset_sandbox {
@@ -1217,7 +1228,9 @@ fn dayz_config_modal(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32, h: f32) {
 
     if open_docs {
         if let Some(docs) = crate::dayz_config::dayz_docs_dir() {
-            let _ = std::process::Command::new("explorer.exe").arg(docs).spawn();
+            if let Err(e) = crate::winproc::open_folder_in_explorer(&docs) {
+                app.fail(e);
+            }
         }
     }
     if reload {
@@ -1329,7 +1342,7 @@ pub fn battleye(ui: &mut egui::Ui, app: &mut LauncherApp) {
         "Contact BattlEye Support",
         "https://www.battleye.com/support/",
     );
-    text(ui, 256., 308., "BattlEye Log Messages", 16., accent_hover());
+    text(ui, 256., 308., "BattlEye Log Messages", 16., accent_link());
     let right = ui.max_rect().right();
     if button(
         ui,
@@ -1479,7 +1492,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
     let v = &mut app.views;
     let w = ui.max_rect().right();
     if v.mods_options {
-        text(ui, 256., 144., "Mods Storage", 16., accent_hover());
+        text(ui, 256., 144., "Mods Storage", 16., accent_link());
         text(
             ui,
             256.,
@@ -1509,10 +1522,11 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 match label {
                     "Find folder..." => {
                         let dir = app.views.copies_dir();
-                        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| {
-                            std::process::Command::new("explorer.exe").arg(dir).spawn()
-                        }) {
-                            app.fail(e.to_string());
+                        if let Err(e) = std::fs::create_dir_all(&dir)
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| crate::winproc::open_folder_in_explorer(&dir))
+                        {
+                            app.fail(e);
                         }
                     }
                     "Change..." => {
@@ -1524,7 +1538,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
             }
         }
-        text(ui, 256., 326., "Watched Folders", 16., accent_hover());
+        text(ui, 256., 326., "Watched Folders", 16., accent_link());
         text(
             ui,
             256.,
@@ -1587,11 +1601,12 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
         let mut do_upd_check = false;
         let mut do_upd_download: Option<(String, String, crate::updates::ReleaseAssets)> = None;
         let mut do_upd_apply = false;
+        let mut open_data_err: Option<String> = None;
         area.show(ui, |ui| {
                 let (canvas, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 1210.), Sense::hover());
                 let oy = canvas.top() - 120.;
-                text(ui, 256., 144. + oy, "Configuration", 16., accent_hover());
+                text(ui, 256., 144. + oy, "Configuration", 16., accent_link());
                 for (y, s) in [
                     (198., "Language:"),
                     (278., "Action after game start:"),
@@ -1601,7 +1616,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
                 combo(
                     ui,
-                    rect(413., 185. + oy, 200., 28.),
+                    rect(413., 185. + oy, 300., 28.),
                     "language",
                     &["English (United States) (English)"],
                     &mut 0,
@@ -1620,8 +1635,8 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &["News", "Parameters", "Mods", "BattlEye", "DLC", "Servers"],
                     &mut v.default_page,
                 );
-                text(ui, 256., 412. + oy, "Compatibility", 16., accent_hover());
-                text(ui, 256., 548. + oy, "One-click join", 16., accent_hover());
+                text(ui, 256., 412. + oy, "Compatibility", 16., accent_link());
+                text(ui, 256., 548. + oy, "One-click join", 16., accent_link());
                 check(
                     ui,
                     258.,
@@ -1654,7 +1669,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     14.,
                     MUTED,
                 );
-                text(ui, 256., 692. + oy, "Performance & Network", 16., accent_hover());
+                text(ui, 256., 692. + oy, "Performance & Network", 16., accent_link());
                 text(ui, 256., 724. + oy, "Server refresh speed:", 14., WHITE);
                 let mut speed_idx = v.refresh_speed.index();
                 combo(
@@ -1677,7 +1692,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut v.perf_hud,
                     "perf-hud",
                 );
-                text(ui, 256., 764. + oy, "Desktop Integration", 16., accent_hover());
+                text(ui, 256., 764. + oy, "Desktop Integration", 16., accent_link());
                 let reg_current = matches!(
                     v.protocol_status,
                     Some(crate::protocol::RegistrationStatus::RegisteredCurrent)
@@ -1727,7 +1742,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     13.5,
                     MUTED,
                 );
-                text(ui, 256., 864. + oy, "Updates & Support", 16., accent_hover());
+                text(ui, 256., 864. + oy, "Updates & Support", 16., accent_link());
                 check(
                     ui,
                     258.,
@@ -1868,8 +1883,12 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
                 if button(ui, rect(258., 956. + oy, 168., 28.), "Open data folder", false) {
                     if let Some(dir) = session::path("") {
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                        if let Err(e) = std::fs::create_dir_all(&dir)
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| crate::winproc::open_folder_in_explorer(&dir))
+                        {
+                            open_data_err = Some(e);
+                        }
                     }
                 }
                 if button(ui, rect(436., 956. + oy, 168., 28.), "Copy diagnostics", false) {
@@ -1909,7 +1928,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     13.5,
                     MUTED,
                 );
-                text(ui, 256., 1036. + oy, "Appearance & Layout", 16., accent_hover());
+                text(ui, 256., 1036. + oy, "Appearance & Layout", 16., accent_link());
                 text(ui, 256., 1070. + oy, "Accent theme:", 14., WHITE);
                 let mut accent_idx = v.accent_theme.index();
                 combo(
@@ -1937,7 +1956,7 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     &mut v.compact_servers,
                     "compact-servers",
                 );
-                text(ui, 256., 1138. + oy, "DayZ Game Config", 16., accent_hover());
+                text(ui, 256., 1138. + oy, "DayZ Game Config", 16., accent_link());
                 let open_cfg_clicked = button(
                     ui,
                     rect(258., 1160. + oy, 250., 28.),
@@ -1987,6 +2006,9 @@ pub fn options(ui: &mut egui::Ui, app: &mut LauncherApp) {
         }
         if do_upd_apply {
             app.apply_staged_update_now(ui.ctx(), true);
+        }
+        if let Some(e) = open_data_err {
+            app.fail(e);
         }
     }
     if app.views.preferences() != before && !app.safe_mode && !app.offline() {
@@ -2250,7 +2272,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                         Sense::hover(),
                     );
                     shade(ui, r, 85);
-                    text(ui, 256., r.center().y - 2., title, 16., accent());
+                    text(ui, 256., r.center().y - 2., title, 16., accent_link());
                 }
             }
             if p.all && !label.to_lowercase().contains(&q) && !key.to_lowercase().contains(&q) {
@@ -2268,7 +2290,21 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
             );
             if res.hovered() || ui.rect_contains_pointer(r) {
                 let star = rect(238., y - 15., 35., 30.);
-                text(ui, 246., y, if fav { "★" } else { "☆" }, 18., TEXT);
+                icon(
+                    ui,
+                    if fav { "param-fav" } else { "param-unfav" },
+                    crate::gui::art::get(if fav {
+                        "favorite.png"
+                    } else {
+                        "not_favorite.png"
+                    }),
+                    rect(246., y - 8., 16., 16.),
+                    if fav {
+                        WHITE
+                    } else {
+                        Color32::from_gray(120)
+                    },
+                );
                 if hit(ui, star, ("favorite", i)).clicked() {
                     changed = true;
                     if fav {
@@ -2292,7 +2328,7 @@ pub fn parameters(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 p.enabled[i] = !p.enabled[i];
             }
             if p.enabled[i] {
-                text(ui, 529., y, "✓", 15., WHITE);
+                draw_checkmark(ui.painter(), check_rect.center(), 10., WHITE);
             }
             if !field {
                 continue;

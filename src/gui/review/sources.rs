@@ -83,6 +83,9 @@ struct History {
 fn game(row: &ServerRow) -> Result<SocketAddrV4> {
     Ok(SocketAddrV4::new(row.ip.parse()?, row.port.try_into()?))
 }
+pub(super) fn norm_version(v: &str) -> String {
+    v.trim().replace('.', "")
+}
 impl History {
     fn new(row: &ServerRow, req: &Requirements, checked: u64) -> Result<Self> {
         ensure!(req.ready() && !req.items.is_empty(), "No verified list");
@@ -97,7 +100,7 @@ impl History {
             query_port: endpoint(row).map_err(anyhow::Error::msg)?.port(),
             name: row.display_name().context("Unnamed server")?.to_owned(),
             map: row.map.clone(),
-            version: row.version.clone(),
+            version: norm_version(&row.version),
             checked,
             mods,
         })
@@ -107,7 +110,10 @@ impl History {
             && endpoint(row).is_ok_and(|ep| ep.port() == self.query_port)
             && row.display_name() == Some(&self.name)
             && row.map == self.map
-            && row.version == self.version
+            && {
+                let rv = norm_version(&row.version);
+                !rv.is_empty() && rv == norm_version(&self.version)
+            }
             && at.checked_sub(self.checked).is_some_and(|age| age < WEEK)
             && valid_ids(&self.mods)
     }
@@ -656,6 +662,42 @@ mod tests {
         .unwrap();
         assert!(bad_discord.discord.is_none());
         assert_eq!(bad_discord.website.as_deref(), Some("https://server.example/"));
+    }
+    #[test]
+    fn history_current_matches_dotted_and_undotted_versions() {
+        let mut r_undotted = row();
+        r_undotted.version = "130164484".into();
+        let mut r_dotted = row();
+        r_dotted.version = "1.30.164484".into();
+        let mut r_other = row();
+        r_other.version = "1.29.164484".into();
+        let mut r_empty = row();
+        r_empty.version = "".into();
+        let mut r_dots = row();
+        r_dots.version = "...".into();
+
+        let mut verified = req(&[10, 20], 2);
+        verified.status = ListStatus::Complete;
+        let t = now();
+        let h_from_undotted = History::new(&r_undotted, &verified, t).unwrap();
+        assert_eq!(h_from_undotted.version, "130164484");
+        assert!(h_from_undotted.current(&r_undotted, t));
+        assert!(h_from_undotted.current(&r_dotted, t));
+        assert!(!h_from_undotted.current(&r_other, t));
+        assert!(!h_from_undotted.current(&r_empty, t));
+        assert!(!h_from_undotted.current(&r_dots, t));
+
+        // Simulate an older on-disk History record saved with a dotted version string.
+        let mut h_legacy_dotted = History::new(&r_undotted, &verified, t).unwrap();
+        h_legacy_dotted.version = "1.30.164484".into();
+        assert!(h_legacy_dotted.current(&r_undotted, t));
+        assert!(h_legacy_dotted.current(&r_dotted, t));
+        assert!(!h_legacy_dotted.current(&r_other, t));
+
+        let mut h_empty = h_from_undotted;
+        h_empty.version = "...".into();
+        assert!(!h_empty.current(&r_empty, t));
+        assert!(!h_empty.current(&r_dots, t));
     }
     #[test]
     #[ignore = "Read a locally published 10,000-ID test manifest and the verified live server history"]

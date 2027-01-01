@@ -991,9 +991,12 @@ mod tests {
         let root = game.ancestors().nth(2).unwrap().join("workshop");
         let items: Vec<_> = installed(&root)?
             .keys()
-            .map(|id| Item {
-                folder: root.join("content/221100").join(id.to_string()),
-                workshop: Some(*id),
+            .filter_map(|id| {
+                let folder = root.join("content").join("221100").join(id.to_string());
+                folder.is_dir().then_some(Item {
+                    folder,
+                    workshop: Some(*id),
+                })
             })
             .collect();
         let start = std::time::Instant::now();
@@ -1016,14 +1019,18 @@ mod tests {
     fn benchmark_verified_library_fast_path() -> Result<()> {
         let game = crate::locator::GamePaths::locate()?.game_dir;
         let root = game.ancestors().nth(2).unwrap().join("workshop");
-        let ids: Vec<u64> = installed(&root)?.keys().copied().collect();
+        let ids: Vec<u64> = installed(&root)?
+            .keys()
+            .copied()
+            .filter(|id| root.join("content").join("221100").join(id.to_string()).is_dir())
+            .collect();
         ensure!(!ids.is_empty(), "No Workshop items");
         let count = ids.len();
 
         let make_items = || -> Vec<Item> {
             ids.iter()
                 .map(|id| Item {
-                    folder: root.join("content/221100").join(id.to_string()),
+                    folder: root.join("content").join("221100").join(id.to_string()),
                     workshop: Some(*id),
                 })
                 .collect()

@@ -43,7 +43,14 @@ pub struct DiskScanReport {
 }
 
 pub fn workshop_root(game_dir: &Path) -> Option<PathBuf> {
-    Some(game_dir.parent()?.parent()?.join("workshop/content/221100"))
+    Some(
+        game_dir
+            .parent()?
+            .parent()?
+            .join("workshop")
+            .join("content")
+            .join("221100"),
+    )
 }
 
 pub fn collect_referenced_ids(
@@ -409,5 +416,25 @@ mod tests {
         assert!(!ws.join("100003").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "scans real Steam Workshop directory (read-only)"]
+    fn real_workshop_disk_scan_read_only() {
+        let paths = crate::locator::GamePaths::locate().expect("GamePaths::locate");
+        let ws = workshop_root(&paths.game_dir).expect("workshop_root");
+        let report = scan_workshop_disk(Some(ws), None, &FxHashSet::default(), &FxHashMap::default());
+        assert!(!report.items.is_empty(), "expected non-empty workshop scan");
+        assert!(report.total_bytes > 0, "expected positive total_bytes");
+        let gb = report.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "items={} total_bytes={} ({:.2} GB) leftover_bytes={} unused_bytes={} subs_known={}",
+            report.items.len(),
+            report.total_bytes,
+            gb,
+            report.leftover_bytes,
+            report.unused_bytes,
+            report.subscriptions_known
+        );
     }
 }

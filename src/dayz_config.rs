@@ -793,4 +793,28 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    #[ignore = "reads real Documents/DayZ config files (read-only)"]
+    fn real_documents_dayz_read_only() {
+        let docs = dayz_docs_dir().expect("dayz_docs_dir");
+        let files = list_config_files(&docs);
+        let loaded = load_visual_config(&docs).expect("load_visual_config");
+        assert!(loaded.config.fov_deg.is_finite());
+        assert!(loaded.config.head_bob.is_finite());
+        assert!(loaded.config.view_distance > 0);
+        assert!(loaded.config.object_view_distance > 0);
+        assert!(loaded.config.shadow_z_distance > 0);
+        println!(
+            "docs={} config_files={} profile={:?} has_dayz_cfg={} fov={:.2} vd={} ovd={} szd={}",
+            docs.display(),
+            files.len(),
+            loaded.profile_file,
+            loaded.has_dayz_cfg,
+            loaded.config.fov_deg,
+            loaded.config.view_distance,
+            loaded.config.object_view_distance,
+            loaded.config.shadow_z_distance
+        );
+    }
 }

@@ -231,6 +231,7 @@ pub struct LauncherApp {
     pub(super) mod_graph_report: crate::mod_graph::ModGraphReport,
     pub(super) mod_graph_scanning: bool,
     pub(super) mod_graph_open: bool,
+    pub(super) mod_graph_notice: Option<(String, bool)>,
     pub(super) pack_code_input: String,
     pub(super) pack_code_notice: Option<String>,
     pub(super) cleaner_open: bool,
@@ -355,6 +356,10 @@ pub(crate) fn accent_hover() -> egui::Color32 {
 
 pub(crate) fn accent_border() -> egui::Color32 {
     current_accent().border()
+}
+
+pub(crate) fn accent_link() -> egui::Color32 {
+    current_accent().link()
 }
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
@@ -565,6 +570,7 @@ impl LauncherApp {
             mod_graph_report: crate::mod_graph::ModGraphReport::default(),
             mod_graph_scanning: false,
             mod_graph_open: false,
+            mod_graph_notice: None,
             pack_code_input: String::new(),
             pack_code_notice: None,
             cleaner_open: false,
@@ -1360,6 +1366,7 @@ impl eframe::App for LauncherApp {
                 || (self.browser.mods && self.review.result.is_none());
             for (id, folder) in self.steam.poll(ctx, fast_pump) {
                 mods_page::installed(&mut self.mod_list, id, folder);
+                self.sync_mod_graph(true);
                 self.push_log(format!("Workshop item {id} installed."));
             }
             for error in self.steam.download_errors(self.preparing.as_ref()) {
@@ -2012,6 +2019,17 @@ impl LauncherApp {
             .collect();
         self.mod_graph_report = crate::mod_graph::analyze(&inputs, &self.mod_graph_cache);
     }
+    pub(super) fn has_unscanned_mods(&self) -> bool {
+        self.mod_list
+            .iter()
+            .any(|m| !m.path.starts_with("steam:") && !self.mod_graph_cache.contains_path(&m.path))
+    }
+    pub(super) fn sync_mod_graph(&mut self, rescan_if_missing: bool) {
+        self.recompute_mod_graph();
+        if rescan_if_missing && !self.offline() && self.has_unscanned_mods() {
+            self.trigger_mod_graph_scan();
+        }
+    }
     pub(super) fn trigger_mod_graph_scan(&mut self) {
         if self.offline() || self.mod_graph_scanning {
             return;
@@ -2159,7 +2177,7 @@ impl LauncherApp {
                 page.label(),
                 FontId::proportional(21.),
                 if self.page == page {
-                    accent_hover()
+                    accent_link()
                 } else {
                     Color32::WHITE
                 },
@@ -2395,6 +2413,7 @@ impl LauncherApp {
                     }
                 }
                 mods_page::apply_downloads(&mut self.mod_list, &ready.folders);
+                self.sync_mod_graph(true);
                 if self.views.fast_join && !self.safe_mode && !self.offline() {
                     let mut ordered_folders: Vec<std::path::PathBuf> = ready
                         .workshop_order

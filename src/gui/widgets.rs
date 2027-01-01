@@ -21,6 +21,57 @@ pub fn border(ui: &egui::Ui, r: Rect, color: Color32) {
     ui.painter()
         .rect_stroke(r.shrink(0.5), 0., Stroke::new(1_f32, color));
 }
+pub fn draw_checkmark(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(-0.42 * size, 0.02 * size),
+            center + vec2(-0.10 * size, 0.36 * size),
+            center + vec2(0.44 * size, -0.34 * size),
+        ],
+        Stroke::new(2.0_f32, color),
+    ));
+}
+pub fn draw_close_x(painter: &egui::Painter, center: egui::Pos2, half: f32, color: Color32) {
+    let stroke = Stroke::new(1.8_f32, color);
+    painter.line_segment(
+        [center + vec2(-half, -half), center + vec2(half, half)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(half, -half), center + vec2(-half, half)],
+        stroke,
+    );
+}
+pub fn draw_pencil(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    let body = vec![
+        center + vec2(-4.5, 4.5),
+        center + vec2(-4.0, 2.0),
+        center + vec2(2.2, -4.2),
+        center + vec2(4.2, -2.2),
+        center + vec2(-2.0, 4.0),
+    ];
+    painter.add(egui::Shape::closed_line(body, stroke));
+    painter.line_segment(
+        [center + vec2(1.0, -3.0), center + vec2(3.0, -1.0)],
+        stroke,
+    );
+}
+pub fn icon_button(
+    ui: &egui::Ui,
+    r: Rect,
+    key: impl std::hash::Hash,
+    tooltip: &str,
+    fg: Color32,
+    draw: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let resp = hit(ui, r, key);
+    let fill = if resp.hovered() { LINE } else { BLACK };
+    ui.painter().rect_filled(r, 0., fill);
+    border(ui, r, LINE);
+    draw(ui.painter(), r.center(), fg);
+    resp.on_hover_text(tooltip).clicked()
+}
 pub fn hit(ui: &egui::Ui, r: Rect, key: impl std::hash::Hash) -> egui::Response {
     ui.interact(r, ui.id().with(key), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -156,11 +207,11 @@ pub fn link(ui: &egui::Ui, x: f32, y: f32, label: &str, url: &str) {
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.),
-        accent_hover(),
+        accent_link(),
     );
     let resp = hit(ui, r, label);
     ui.painter()
-        .hline(r.x_range(), r.bottom(), Stroke::new(1_f32, accent()));
+        .hline(r.x_range(), r.bottom(), Stroke::new(1_f32, accent_link()));
     if resp.clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }

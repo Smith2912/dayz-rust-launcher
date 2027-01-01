@@ -959,4 +959,19 @@ mod tests {
         assert!(d.details.join(" ").contains("%USERPROFILE%"));
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    #[ignore = "reads real DayZ logs in LOCALAPPDATA (read-only)"]
+    fn real_dayz_logs_read_only() {
+        let game_dir = crate::locator::GamePaths::locate().ok().map(|p| p.game_dir);
+        let d = analyze_latest(Some(0), Vec::new(), Vec::new(), game_dir, false);
+        println!(
+            "severity={:?} title={:?} source={:?} details={} culprit={:?}",
+            d.severity,
+            d.title,
+            d.source_file.as_ref().and_then(|p| p.file_name()),
+            d.details.len(),
+            d.culprit_mod.as_ref().map(|m| (&m.name, m.steam_id))
+        );
+    }
 }

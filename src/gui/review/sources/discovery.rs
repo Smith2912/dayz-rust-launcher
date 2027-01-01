@@ -42,11 +42,12 @@ fn public(ip: Ipv4Addr) -> bool {
 }
 fn key(row: &ServerRow) -> Option<Key> {
     let addr = game(row).ok()?;
+    let version = norm_version(&row.version);
     if row.locked
         || addr.port() == 0
         || !public(*addr.ip())
         || row.map.is_empty()
-        || row.version.is_empty()
+        || version.is_empty()
     {
         return None;
     }
@@ -56,7 +57,7 @@ fn key(row: &ServerRow) -> Option<Key> {
         endpoint(row).ok()?.port(),
         row.display_name()?,
         &row.map,
-        &row.version,
+        &version,
     ))
     .ok()?;
     digest::digest(&digest::SHA256, &payload)
@@ -223,6 +224,23 @@ mod tests {
         s.query = "8.8.8.8:27016".into();
         assert_ne!(key(&s).unwrap(), first);
         s.name = None;
+        assert!(key(&s).is_none());
+    }
+
+    #[test]
+    fn peer_key_matches_dotted_and_undotted_versions() {
+        let mut s = row();
+        s.ip = "8.8.8.8".into();
+        s.version = "1.30.164484".into();
+        let k_dotted = key(&s).expect("dotted key");
+        s.version = "130164484".into();
+        let k_undotted = key(&s).expect("undotted key");
+        assert_eq!(k_dotted, k_undotted);
+        s.version = "1.29.164484".into();
+        assert_ne!(key(&s).expect("other key"), k_dotted);
+        s.version = "".into();
+        assert!(key(&s).is_none());
+        s.version = "...".into();
         assert!(key(&s).is_none());
     }
 }

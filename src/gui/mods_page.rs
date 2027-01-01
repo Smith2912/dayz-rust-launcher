@@ -7,7 +7,7 @@ use eframe::egui;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
 use std::path::{Path, PathBuf};
 
-use crate::gui::{accent, accent_hover, LauncherApp, MUTED, RED, RED_HOVER, ROW_HOVER, TEXT};
+use crate::gui::{accent, accent_hover, accent_link, LauncherApp, MUTED, RED, RED_HOVER, ROW_HOVER, TEXT};
 use crate::presets::{self, AddonId, PresetInfo};
 
 #[derive(Clone)]
@@ -198,19 +198,21 @@ pub fn scan_mods_fast(
         }
     }
     for path in local_paths {
-        let dir = Path::new(path);
+        let cleaned = clean_local_path(path);
+        let dir = Path::new(&cleaned);
         if !dir.is_dir() {
             continue;
         }
         let target = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
         if let Some(i) = seen.get(&target) {
-            if !out[*i].aliases.iter().any(|a| a.eq_ignore_ascii_case(path))
-                && !out[*i].path.eq_ignore_ascii_case(path)
+            let key = norm_path_key(&cleaned);
+            if !out[*i].aliases.iter().any(|a| norm_path_key(a) == key)
+                && norm_path_key(&out[*i].path) != key
             {
-                out[*i].aliases.push(path.into());
+                out[*i].aliases.push(cleaned.clone());
             }
             if out[*i].local_name.is_none() {
-                out[*i].local_name = read_meta_name(path);
+                out[*i].local_name = read_meta_name(&cleaned);
             }
             continue;
         }
@@ -226,14 +228,14 @@ pub fn scan_mods_fast(
         {
             let m = &mut out[pos];
             m.aliases.push(m.path.clone());
-            m.path = path.into();
+            m.path = cleaned.clone();
             m.steam_id = None;
-            m.local_name = read_meta_name(path);
+            m.local_name = read_meta_name(&cleaned);
             seen.insert(target, pos);
             continue;
         }
-        let mut m = entry(path.into(), name, None);
-        m.local_name = read_meta_name(path);
+        let mut m = entry(cleaned.clone(), name, None);
+        m.local_name = read_meta_name(&cleaned);
         seen.insert(target, out.len());
         out.push(m);
     }
@@ -264,7 +266,13 @@ pub fn apply_signatures(mods: &mut [ModEntry], results: Vec<(String, bool)>) {
 }
 
 fn workshop_root(game: &Path) -> Option<PathBuf> {
-    Some(game.parent()?.parent()?.join("workshop/content/221100"))
+    Some(
+        game.parent()?
+            .parent()?
+            .join("workshop")
+            .join("content")
+            .join("221100"),
+    )
 }
 
 fn scan_workshop(
@@ -393,8 +401,61 @@ fn split_name(label: &str) -> (&str, Option<u64>) {
     (label, None)
 }
 
+fn clean_local_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    while s.ends_with('\\') {
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
+}
+
+fn norm_path_key(raw: &str) -> String {
+    clean_local_path(raw).to_ascii_lowercase()
+}
+
 fn matches_path(m: &ModEntry, path: &str) -> bool {
-    m.path.eq_ignore_ascii_case(path) || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(path))
+    let key = norm_path_key(path);
+    norm_path_key(&m.path) == key || m.aliases.iter().any(|a| norm_path_key(a) == key)
+}
+
+fn resolve_mod_dir(
+    game_dir: &Path,
+    path: &str,
+    steam_id: Option<u64>,
+    aliases: &[String],
+) -> Option<PathBuf> {
+    let try_one = |raw: &str| -> Option<PathBuf> {
+        if raw.starts_with("steam:") {
+            return None;
+        }
+        let cleaned = clean_local_path(raw);
+        if cleaned.is_empty() {
+            return None;
+        }
+        let candidate = game_dir.join(cleaned);
+        candidate.is_dir().then_some(candidate)
+    };
+    if let Some(dir) = try_one(path) {
+        return Some(dir);
+    }
+    for alias in aliases {
+        if let Some(dir) = try_one(alias) {
+            return Some(dir);
+        }
+    }
+    if let Some(id) = steam_id {
+        if let Some(ws) = workshop_root(game_dir) {
+            let candidate = ws.join(id.to_string());
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn last_preset(presets: &[PresetInfo]) -> Option<String> {
@@ -501,7 +562,15 @@ pub(super) fn preset_menu(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32) {
                 if !valid {
                     border(ui, field, RED);
                 }
-                if button(ui, rect(x + 272., 169., 22., 34.), "✓", false) && valid {
+                if icon_button(
+                    ui,
+                    rect(x + 272., 169., 22., 34.),
+                    "preset-save-ok",
+                    "Save preset",
+                    if valid { WHITE } else { MUTED },
+                    |p, c, col| draw_checkmark(p, c, 10., col),
+                ) && valid
+                {
                     let name = app.preset_new_name.trim().to_string();
                     if let Some(old) = app.views.rename_from.take() {
                         match presets::rename_preset(&presets::presets_folder(), &old, &name) {
@@ -528,7 +597,14 @@ pub(super) fn preset_menu(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32) {
                     app.preset_new_name.clear();
                     app.views.save_as = false;
                 }
-                if button(ui, rect(x + 294., 169., 21., 34.), "✕", false) {
+                if icon_button(
+                    ui,
+                    rect(x + 294., 169., 21., 34.),
+                    "preset-save-cancel",
+                    "Cancel",
+                    WHITE,
+                    |p, c, col| draw_close_x(p, c, 4.5, col),
+                ) {
                     app.views.save_as = false;
                 }
                 if !valid {
@@ -558,12 +634,26 @@ pub(super) fn preset_menu(ui: &mut egui::Ui, app: &mut LauncherApp, w: f32) {
                 if button(ui, rect(x + 243., y - 13., 25., 26.), "↻", false) {
                     chosen = Some(pi.name.clone());
                 }
-                if button(ui, rect(x + 270., y - 13., 25., 26.), "✎", false) {
+                if icon_button(
+                    ui,
+                    rect(x + 270., y - 13., 25., 26.),
+                    ("preset-rename", i),
+                    "Rename preset",
+                    WHITE,
+                    draw_pencil,
+                ) {
                     app.views.rename_from = Some(pi.name.clone());
                     app.preset_new_name = pi.name.clone();
                     app.views.save_as = true;
                 }
-                if button(ui, rect(x + 297., y - 13., 20., 26.), "×", false) {
+                if icon_button(
+                    ui,
+                    rect(x + 297., y - 13., 20., 26.),
+                    ("preset-delete", i),
+                    "Delete preset",
+                    WHITE,
+                    |p, c, col| draw_close_x(p, c, 4.0, col),
+                ) {
                     app.views.delete_preset = Some(pi.name.clone());
                 }
             }
@@ -877,6 +967,8 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
             .clicked()
         {
             app.mod_graph_open = true;
+            app.mod_graph_notice = None;
+            app.recompute_mod_graph();
             if !app.offline() {
                 app.trigger_mod_graph_scan();
             }
@@ -995,6 +1087,8 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 4 => copy_pack_code(ui, app),
                 5 => {
                     app.mod_graph_open = true;
+                    app.mod_graph_notice = None;
+                    app.recompute_mod_graph();
                     if !app.offline() {
                         app.trigger_mod_graph_scan();
                     }
@@ -1361,7 +1455,11 @@ fn row(
         }
         border(ui, preview, LINE);
         for (i, hint) in [
-            "Open Steam Workshop",
+            if m.steam_id.is_some() {
+                "Open Steam Workshop"
+            } else {
+                "Open folder in Windows Explorer"
+            },
             "Copy link or path",
             "Displays more options",
             "Collapse details",
@@ -1417,6 +1515,8 @@ fn row(
                             ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
                                 "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
                             )));
+                        } else {
+                            *command = Some((1, m.path.clone(), m.steam_id));
                         }
                     }
                     1 => ui.output_mut(|o| {
@@ -1435,7 +1535,14 @@ fn row(
             }
         }
         if actions.as_ref() == Some(&m.path) {
-            let area = rect((x + 120.).min(r.right() - 210.), y + 214., 210., 150.);
+            let area = rect((x + 120.).min(r.right() - 246.), y + 214., 246., 150.);
+            let mut disabled = Vec::new();
+            if m.steam_id.is_none() {
+                disabled.push(0);
+            }
+            if m.path.starts_with("steam:") {
+                disabled.extend([1, 2, 3]);
+            }
             if let Some(idx) = menu_enabled(
                 ui,
                 "mod-actions",
@@ -1446,7 +1553,7 @@ fn row(
                     "Copy as a local mod",
                     "Copy to a folder...",
                 ],
-                if m.steam_id.is_some() { &[] } else { &[0] },
+                &disabled,
             ) {
                 *command = Some((idx, m.path.clone(), m.steam_id));
                 *actions = None;
@@ -1533,7 +1640,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     Align2::LEFT_CENTER,
                     title,
                     FontId::proportional(16.),
-                    accent_hover(),
+                    accent_link(),
                 );
                 if !items.is_empty() {
                     let badge = rect(
@@ -1701,11 +1808,21 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                 }
             }
             1 => {
-                if let Err(e) = std::process::Command::new("explorer.exe")
-                    .arg(&source)
-                    .spawn()
-                {
-                    app.fail(format!("Unable to open folder: {e}"));
+                let aliases: Vec<String> = app
+                    .mod_list
+                    .iter()
+                    .find(|m| matches_path(m, &path) || (id.is_some() && m.steam_id == id))
+                    .map(|m| m.aliases.clone())
+                    .unwrap_or_default();
+                match resolve_mod_dir(&app.paths.game_dir, &path, id, &aliases) {
+                    Some(dir) => {
+                        if let Err(e) = crate::winproc::open_folder_in_explorer(&dir) {
+                            app.fail(e);
+                        }
+                    }
+                    None => {
+                        app.fail("Mod folder was not found on disk (download the mod first).");
+                    }
                 }
             }
             2 | 3 => {
@@ -1973,9 +2090,9 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
     let screen = ctx.screen_rect();
     let mut close = false;
     let mut rescan = false;
-    let mut enable_idx = None;
+    let mut enable_path: Option<String> = None;
     let mut fix_all = false;
-    let mut fix_single: Option<(usize, usize)> = None;
+    let mut fix_single: Option<(String, String)> = None;
 
     egui::Area::new(egui::Id::new("mod-graph-modal"))
         .fixed_pos(screen.min)
@@ -2022,7 +2139,8 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                 );
             }
 
-            let list_r = rect(x + 14., y + 52., box_w - 28., box_h - 114.);
+            let list_h = box_h - if app.mod_graph_notice.is_some() { 144. } else { 114. };
+            let list_r = rect(x + 14., y + 52., box_w - 28., list_h);
             ui.painter().rect_filled(list_r, 0., Color32::from_gray(11));
             border(ui, list_r, LINE);
             let mut inner = ui.child_ui_with_id_source(
@@ -2219,14 +2337,17 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                     12.,
                                     MUTED,
                                 );
-                                if let Some((pidx, _)) = provider {
-                                    if button(
-                                        ui,
-                                        rect(row_r.right() - 122., row_r.center().y - 12., 112., 24.),
-                                        "Enable Provider",
-                                        true,
-                                    ) {
-                                        enable_idx = Some(*pidx);
+                                if !app.mod_graph_scanning {
+                                    if let Some((pidx, _)) = provider {
+                                        if button(
+                                            ui,
+                                            rect(row_r.right() - 122., row_r.center().y - 12., 112., 24.),
+                                            "Enable Provider",
+                                            true,
+                                        ) {
+                                            enable_path =
+                                                app.mod_list.get(*pidx).map(|m| m.path.clone());
+                                        }
                                     }
                                 }
                             }
@@ -2253,13 +2374,23 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                                     12.,
                                     MUTED,
                                 );
-                                if button(
-                                    ui,
-                                    rect(row_r.right() - 98., row_r.center().y - 12., 88., 24.),
-                                    "Fix Order",
-                                    false,
-                                ) {
-                                    fix_single = Some((*dep_idx, *mod_idx));
+                                if !app.mod_graph_scanning
+                                    && button(
+                                        ui,
+                                        rect(row_r.right() - 98., row_r.center().y - 12., 88., 24.),
+                                        "Fix Order",
+                                        false,
+                                    )
+                                {
+                                    fix_single = match (
+                                        app.mod_list.get(*dep_idx),
+                                        app.mod_list.get(*mod_idx),
+                                    ) {
+                                        (Some(dep), Some(user)) => {
+                                            Some((dep.path.clone(), user.path.clone()))
+                                        }
+                                        _ => None,
+                                    };
                                 }
                             }
                             crate::mod_graph::ModIssue::PrefixCollision { prefixes, mods } => {
@@ -2306,10 +2437,46 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
                 });
 
             let by = r.bottom() - 48.;
-            if button(ui, rect(x + 14., by, 122., 34.), "Rescan PBOs", false) {
+            if let Some((msg, is_warn)) = &app.mod_graph_notice {
+                let nr = rect(x + 14., by - 32., box_w - 28., 26.);
+                ui.painter().rect_filled(
+                    nr,
+                    0.,
+                    if *is_warn {
+                        Color32::from_rgb(0x46, 0x2E, 0x0A)
+                    } else {
+                        Color32::from_rgb(0x11, 0x3A, 0x29)
+                    },
+                );
+                border(
+                    ui,
+                    nr,
+                    if *is_warn {
+                        Color32::from_rgb(0xE0, 0xA8, 0x2E)
+                    } else {
+                        Color32::from_rgb(0x00, 0xB0, 0x70)
+                    },
+                );
+                text(
+                    ui,
+                    nr.left() + 10.,
+                    nr.center().y,
+                    msg,
+                    12.5,
+                    if *is_warn {
+                        Color32::from_rgb(0xFF, 0xD6, 0x85)
+                    } else {
+                        Color32::from_rgb(0x88, 0xFF, 0xCC)
+                    },
+                );
+            }
+            if !app.mod_graph_scanning
+                && button(ui, rect(x + 14., by, 122., 34.), "Rescan PBOs", false)
+            {
                 rescan = true;
             }
-            if app.mod_graph_report.load_order_count() > 0
+            if !app.mod_graph_scanning
+                && app.mod_graph_report.load_order_count() > 0
                 && button(
                     ui,
                     rect(x + 148., by, 174., 34.),
@@ -2326,39 +2493,147 @@ fn mod_graph_modal(ctx: &egui::Context, app: &mut LauncherApp) {
             }
         });
 
-    if rescan {
-        app.mod_graph_cache = crate::mod_graph::ModGraphCache::default();
-        app.trigger_mod_graph_scan();
+    fn scan_inputs(mod_list: &[ModEntry]) -> Vec<crate::mod_graph::ModScanInput> {
+        mod_list
+            .iter()
+            .map(|m| crate::mod_graph::ModScanInput {
+                path: m.path.clone(),
+                display: m.display.clone(),
+                enabled: m.enabled,
+            })
+            .collect()
     }
-    if let Some(pidx) = enable_idx {
-        if let Some(m) = app.mod_list.get_mut(pidx) {
-            m.enabled = true;
-            app.recompute_mod_graph();
-            app.save_session();
-        }
-    }
-    if let Some((dep_idx, user_idx)) = fix_single {
-        if dep_idx < app.mod_list.len() && user_idx < app.mod_list.len() && dep_idx > user_idx {
-            let item = app.mod_list.remove(dep_idx);
-            app.mod_list.insert(user_idx, item);
-            app.recompute_mod_graph();
-            app.save_session();
-        }
-    }
-    if fix_all {
-        let new_order =
-            crate::mod_graph::compute_reordered_indices(app.mod_list.len(), &app.mod_graph_report);
-        let old = std::mem::take(&mut app.mod_list);
+    fn apply_order_vec(mod_list: &mut Vec<ModEntry>, new_order: Vec<usize>) {
+        let old = std::mem::take(mod_list);
         let mut slots: Vec<Option<ModEntry>> = old.into_iter().map(Some).collect();
-        app.mod_list = new_order
+        *mod_list = new_order
             .into_iter()
             .filter_map(|i| slots.get_mut(i).and_then(Option::take))
             .collect();
+    }
+
+    if rescan && !app.mod_graph_scanning {
+        app.mod_graph_cache = crate::mod_graph::ModGraphCache::default();
+        app.mod_graph_report = crate::mod_graph::ModGraphReport::default();
+        app.mod_graph_notice = None;
+        app.trigger_mod_graph_scan();
+    }
+    if let Some(target_path) = enable_path {
+        if !app.mod_graph_scanning {
+            if let Some(m) = app
+                .mod_list
+                .iter_mut()
+                .find(|m| m.path.eq_ignore_ascii_case(&target_path))
+            {
+                let display = m.display.clone();
+                m.enabled = true;
+                app.recompute_mod_graph();
+                let mut reordered = false;
+                if app.mod_graph_report.load_order_count() > 0 {
+                    let inputs = scan_inputs(&app.mod_list);
+                    let new_order = crate::mod_graph::compute_reordered_indices(
+                        inputs.len(),
+                        &app.mod_graph_report,
+                    );
+                    if crate::mod_graph::is_safe_order_improvement(
+                        &inputs,
+                        &new_order,
+                        &app.mod_graph_cache,
+                    )
+                    .is_some()
+                    {
+                        apply_order_vec(&mut app.mod_list, new_order);
+                        app.recompute_mod_graph();
+                        reordered = true;
+                    }
+                }
+                app.mod_graph_notice = Some((
+                    if reordered {
+                        format!("Enabled \"{display}\" and updated load order.")
+                    } else {
+                        format!("Enabled \"{display}\".")
+                    },
+                    false,
+                ));
+                app.save_session();
+            }
+        }
+    }
+    if let Some((dep_path, user_path)) = fix_single {
+        if !app.mod_graph_scanning {
+            app.recompute_mod_graph();
+            let dep_idx = app
+                .mod_list
+                .iter()
+                .position(|m| m.path.eq_ignore_ascii_case(&dep_path));
+            let user_idx = app
+                .mod_list
+                .iter()
+                .position(|m| m.path.eq_ignore_ascii_case(&user_path));
+            if let (Some(dep_idx), Some(user_idx)) = (dep_idx, user_idx) {
+                let inputs = scan_inputs(&app.mod_list);
+                let new_order = crate::mod_graph::compute_single_order_fix(
+                    inputs.len(),
+                    &app.mod_graph_report,
+                    dep_idx,
+                    user_idx,
+                );
+                if let Some((before, after)) = crate::mod_graph::is_safe_order_improvement(
+                    &inputs,
+                    &new_order,
+                    &app.mod_graph_cache,
+                ) {
+                    apply_order_vec(&mut app.mod_list, new_order);
+                    app.recompute_mod_graph();
+                    app.save_session();
+                    app.mod_graph_notice = Some((
+                        format!("Fixed {} load-order issue(s).", before - after),
+                        false,
+                    ));
+                } else {
+                    app.mod_graph_notice = Some((
+                        "Cannot auto-reorder this pair due to a circular dependency.".into(),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+    if fix_all && !app.mod_graph_scanning {
         app.recompute_mod_graph();
-        app.save_session();
+        let inputs = scan_inputs(&app.mod_list);
+        let new_order =
+            crate::mod_graph::compute_reordered_indices(inputs.len(), &app.mod_graph_report);
+        if let Some((before, after)) = crate::mod_graph::is_safe_order_improvement(
+            &inputs,
+            &new_order,
+            &app.mod_graph_cache,
+        ) {
+            apply_order_vec(&mut app.mod_list, new_order);
+            app.recompute_mod_graph();
+            app.save_session();
+            app.mod_graph_notice = Some(if after == 0 {
+                (format!("Fixed all {before} load-order issue(s)."), false)
+            } else {
+                (
+                    format!(
+                        "Fixed {} load-order issue(s); {after} circular dependency(ies) cannot be auto-ordered.",
+                        before - after
+                    ),
+                    true,
+                )
+            });
+        } else {
+            app.mod_graph_notice = Some((
+                "Remaining load-order issue(s) form a circular dependency and cannot be auto-ordered."
+                    .into(),
+                true,
+            ));
+        }
     }
     if close {
         app.mod_graph_open = false;
+        app.mod_graph_notice = None;
     }
 }
 
@@ -2839,14 +3114,14 @@ pub(super) fn merge_steam_workshop(app: &mut LauncherApp) {
         }
     }
     if changed {
-        app.recompute_mod_graph();
+        app.sync_mod_graph(true);
     }
 }
 pub(super) fn register_local_mod(app: &mut LauncherApp, dir: &Path) -> Option<String> {
     if !dir.is_absolute() || !dir.is_dir() || !is_local_mod_dir(dir) {
         return None;
     }
-    let stored = dir.display().to_string();
+    let stored = clean_local_path(&dir.display().to_string());
     if stored.contains([';', '"', '\0', '\n', '\r']) {
         return None;
     }
@@ -2859,7 +3134,12 @@ pub(super) fn register_local_mod(app: &mut LauncherApp, dir: &Path) -> Option<St
         .to_string_lossy()
         .trim_start_matches('@')
         .to_owned();
-    if !app.session.local.iter().any(|p| p.eq_ignore_ascii_case(&stored)) {
+    if !app
+        .session
+        .local
+        .iter()
+        .any(|p| norm_path_key(p) == norm_path_key(&stored))
+    {
         app.session.local.push(stored.clone());
     }
     let mut local = entry(stored.clone(), name, None);
@@ -2874,16 +3154,17 @@ pub(super) fn register_local_mod(app: &mut LauncherApp, dir: &Path) -> Option<St
 
 pub(super) fn add_local_paths(mods: &mut Vec<ModEntry>, paths: &[String]) {
     for path in paths {
-        let p = Path::new(path);
-        if p.is_absolute() && p.is_dir() && !mods.iter().any(|m| matches_path(m, path)) {
+        let cleaned = clean_local_path(path);
+        let p = Path::new(&cleaned);
+        if p.is_absolute() && p.is_dir() && !mods.iter().any(|m| matches_path(m, &cleaned)) {
             let name = p
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .trim_start_matches('@')
                 .to_owned();
-            let mut m = entry(path.clone(), name, None);
-            m.local_name = read_meta_name(path);
+            let mut m = entry(cleaned.clone(), name, None);
+            m.local_name = read_meta_name(&cleaned);
             m.signatures_present = has_signatures(p);
             mods.push(m);
         }
@@ -2900,7 +3181,7 @@ pub(super) fn select_ids(mods: &mut Vec<ModEntry>, ids: &[String]) -> Vec<String
             by_id.entry(id).or_insert(i);
         }
         for p in std::iter::once(&m.path).chain(&m.aliases) {
-            by_path.entry(p.to_ascii_lowercase()).or_insert(i);
+            by_path.entry(norm_path_key(p)).or_insert(i);
         }
     }
     let mut old: Vec<_> = mods.drain(..).map(Some).collect();
@@ -2916,7 +3197,7 @@ pub(super) fn select_ids(mods: &mut Vec<ModEntry>, ids: &[String]) -> Vec<String
         }
         let index = match &key {
             AddonId::Steam(id) => by_id.get(id),
-            AddonId::Local(path) => by_path.get(&path.to_ascii_lowercase()),
+            AddonId::Local(path) => by_path.get(&norm_path_key(path)),
         };
         let mut m = if let Some(&i) = index {
             let Some(m) = old[i].take() else { continue };
@@ -2990,6 +3271,7 @@ pub(super) fn apply_preset(app: &mut LauncherApp) {
         }
     };
     let unresolved = select_ids(&mut app.mod_list, &ids);
+    app.sync_mod_graph(true);
     app.push_log(format!(
         "preset applied: {} resolved, {} unresolved",
         ids.len() - unresolved.len(),
@@ -3102,6 +3384,15 @@ mod tests {
         assert!(!matches_path(&m, "!dzbl/@Other_123"));
     }
     #[test]
+    fn select_ids_matches_local_preset_with_trailing_backslash_and_case_diff() {
+        let mut mods = vec![entry(r"P:\!Mods\@Test".into(), "Test".into(), None)];
+        let missing = select_ids(&mut mods, &[r"local:P:\!MODS\@TEST\".into()]);
+        assert!(missing.is_empty());
+        assert_eq!(mods.len(), 1);
+        assert!(mods[0].enabled);
+        assert_eq!(mods[0].path, r"P:\!Mods\@Test");
+    }
+    #[test]
     fn apply_downloads_inserts_new_workshop_mods_without_enabling_them() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3141,5 +3432,48 @@ mod tests {
         assert!(!inserted.enabled);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Read-only audit of all locally installed mod folders and presets"]
+    fn real_all_mod_folders_resolve_cleanly() {
+        let game_dir = crate::locator::GamePaths::locate().unwrap().game_dir;
+        let mods = scan_mods_fast(&game_dir, None);
+        assert!(!mods.is_empty(), "No installed mods found");
+        for m in &mods {
+            let dir = resolve_mod_dir(&game_dir, &m.path, m.steam_id, &m.aliases)
+                .unwrap_or_else(|| panic!("Could not resolve folder for {} ({})", m.display, m.path));
+            let resolved = crate::winproc::resolve_openable_dir(&dir).unwrap_or_else(|e| {
+                panic!("Could not open dir {} for {}: {e}", dir.display(), m.display)
+            });
+            assert!(resolved.is_dir(), "Not a dir: {}", resolved.display());
+            let s = resolved.to_string_lossy();
+            assert!(!s.contains('/'), "Forward slash in resolved path: {s}");
+            assert!(!s.starts_with(r"\\?\"), "Verbatim prefix in resolved path: {s}");
+        }
+        let preset_list = presets::load_presets(&presets::presets_folder());
+        for pi in &preset_list {
+            let mut copy = mods.clone();
+            let _ = select_ids(&mut copy, &pi.ids);
+            for tok in &pi.ids {
+                if let Some(AddonId::Local(lp)) = AddonId::parse(tok) {
+                    if Path::new(&clean_local_path(&lp)).is_dir() {
+                        assert!(
+                            !copy.iter().any(|m| {
+                                norm_path_key(&m.path) == norm_path_key(&lp)
+                                    && m.display.starts_with("Missing local mod")
+                            }),
+                            "Preset {} created false Missing local mod for {lp}",
+                            pi.name
+                        );
+                    }
+                }
+            }
+        }
+        println!(
+            "Resolved {} installed mod folders cleanly; checked {} preset(s).",
+            mods.len(),
+            preset_list.len()
+        );
     }
 }

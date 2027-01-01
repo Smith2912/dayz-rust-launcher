@@ -462,7 +462,7 @@ fn row(
                 "Unknown"
             },
             14.,
-            RED_HOVER,
+            accent_link(),
         );
         if button(ui, rect(568., y - 13., 112., 27.), "More details...", false) {
             *open = true;
@@ -493,7 +493,7 @@ fn draw_intel_card(
     let key = super::intel::key_for(s);
     let samples = key.map(|k| intel.history(k)).unwrap_or(&[]);
 
-    text(ui, bx + 10., by + 14., "Population History", 13., accent_hover());
+    text(ui, bx + 10., by + 14., "Population History", 13., accent_link());
     let stats_text = if !samples.is_empty() {
         let peak = samples.iter().map(|p| p.players).max().unwrap_or(0);
         let cap = samples.last().map(|p| p.max_players).unwrap_or(0);
@@ -513,11 +513,13 @@ fn draw_intel_card(
     ui.painter().rect_filled(chart, 0., Color32::from_gray(16));
     border(ui, chart, LINE);
     let mid_y = chart.center().y;
-    ui.painter().hline(
-        chart.x_range(),
-        mid_y,
-        Stroke::new(1.0_f32, Color32::from_gray(38)),
-    );
+    if !samples.is_empty() {
+        ui.painter().hline(
+            chart.x_range(),
+            mid_y,
+            Stroke::new(1.0_f32, Color32::from_gray(38)),
+        );
+    }
     if samples.len() >= 2 {
         let max_cap = samples
             .iter()
@@ -953,7 +955,7 @@ fn details(ui: &egui::Ui, s: &ServerRow, x: f32, y: f32, full: bool) {
         }
         text(
             ui,
-            x + if image.is_some() { 30. } else { 10. },
+            x + if image.is_some() { 34. } else { 10. },
             cy,
             value,
             14.,
@@ -1676,7 +1678,9 @@ fn server_mods(ctx: &egui::Context, app: &mut LauncherApp) {
                         } else if let Some(lp) = &item.local_path {
                             if button(ui, rect(r.right() - 90., cy - 13., 82., 26.), "Folder", false) {
                                 let dir = app.paths.game_dir.join(lp);
-                                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                                if let Err(e) = crate::winproc::open_folder_in_explorer(&dir) {
+                                    app.fail(e);
+                                }
                             }
                         } else if button(ui, rect(r.right() - 102., cy - 13., 94., 26.), "Pick folder…", false) {
                             if let Some(dir) = app.views.pick_folder("Select local mod folder") {

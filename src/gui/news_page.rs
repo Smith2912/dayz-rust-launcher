@@ -140,7 +140,7 @@ pub fn ui(ui: &mut egui::Ui, app: &mut LauncherApp) {
                     if app.session.read_through.is_some_and(|id| post.id <= id) {
                         TEXT
                     } else {
-                        accent()
+                        accent_link()
                     },
                 ),
                 (

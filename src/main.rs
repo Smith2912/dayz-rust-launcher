@@ -237,6 +237,7 @@ fn elevate_to_steam_level(args: &[String]) -> anyhow::Result<bool> {
         arg_list.replace('\'', "''")
     );
     let status = std::process::Command::new("powershell")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-Command", &ps])
         .status()?;
     Ok(status.success())
